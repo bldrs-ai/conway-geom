@@ -9,3 +9,4 @@ build/
 cache/
 Dist/
 vs2022/
+build-wasm-dependencies/
