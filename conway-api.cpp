@@ -2028,7 +2028,15 @@ EMSCRIPTEN_BINDINGS(my_module) {
                        &InitializeGeometryProcessor);
   emscripten::function("freeGeometryProcessor", &FreeGeometryProcessor);
   emscripten::function("geometryToObj", &GeometryToObj);
-  emscripten::function("geometryToGltf", &GeometryToGltf);
+  // take_ownership so embind MOVES the returned ResultsGltf into its wire
+  // object. Under the default policy GenericBindingType copies it
+  // (`new T(v)`), which briefly holds every GLB buffer twice on the heap —
+  // one of the copies that ran D3D224's export out of memory
+  // (bldrs-ai/conway#807, operations/glb_buffer.h). The `buffers` field is
+  // still copied once more when JS reads it: value_object fields are always
+  // read under the default policy.
+  emscripten::function("geometryToGltf", &GeometryToGltf,
+                       emscripten::return_value_policy::take_ownership());
   emscripten::function("getAxis1Placement", &GetAxis1Placement);
   emscripten::function("getAxis2Placement2D", &GetAxis2Placement2D);
   emscripten::function("getAxis2Placement3D", &GetAxis2Placement3D);

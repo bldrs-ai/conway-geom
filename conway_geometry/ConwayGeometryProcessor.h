@@ -54,6 +54,7 @@
 #include <GLTFSDK/Serialize.h>
 
 #include "operations/geometry_utils.h"
+#include "operations/glb_buffer.h"
 // #include "representation/IfcGeometry.h"
 #include "representation/Geometry.h"
 #include "structures/parse_buffer.h"
@@ -79,9 +80,14 @@ class StreamWriter : public Microsoft::glTF::IStreamWriter {
 
   // Resolves the relative URIs of any external resources declared in the glTF
   // manifest
+  //
+  // Block-backed rather than a std::ostringstream, so a large .gltf's .bin
+  // never needs one doubling allocation of its whole size — see
+  // operations/glb_buffer.h and bldrs-ai/conway#807. GeometryToGltf reads
+  // these back as BlockStream.
   std::shared_ptr<std::ostream> GetOutputStream(
       const std::string& filename) const override {
-    auto stream = std::make_shared<std::ostringstream>();
+    auto stream = std::make_shared<conway::geometry::BlockStream>();
     uris.push_back(filename);
     return stream;
   }

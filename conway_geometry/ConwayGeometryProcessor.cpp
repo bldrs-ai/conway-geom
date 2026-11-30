@@ -1450,12 +1450,21 @@ ConwayGeometryProcessor::GeometryToGltf(
         std::filesystem::path(filePath).parent_path());
     std::unique_ptr<Microsoft::glTF::ResourceWriter> resourceWriter;
 
+    // The GLB's BIN chunk accumulates here. Kept as a raw pointer because the
+    // resource writer owns it; it lives as long as bufferBuilder does, which
+    // outlives the AssembleGlb call that drains it below.
+    BlockStream *glbBinaryStream = nullptr;
+
     if (!isGlb) {
       resourceWriter = std::make_unique<Microsoft::glTF::GLTFResourceWriter>(
           std::move(streamWriter));
     } else {
+      auto binaryStream = std::make_unique<BlockStream>();
+
+      glbBinaryStream = binaryStream.get();
+
       resourceWriter = std::make_unique<Microsoft::glTF::GLBResourceWriter>(
-          std::move(streamWriter));
+          std::move(streamWriter), std::move(binaryStream));
     }
 
     // Use the BufferBuilder helper class to simplify the process of
@@ -2035,31 +2044,20 @@ ConwayGeometryProcessor::GeometryToGltf(
     auto &genericResourceWriter = bufferBuilder.GetResourceWriter();
 
     if (isGlb) {
-      auto glbResourceWriter =
-          static_cast<Microsoft::glTF::GLBResourceWriter *>(
-              &genericResourceWriter);
-
       filePath += ".glb";
 
-      glbResourceWriter->Flush(
-          manifest,
-          filePath);  // A GLB container isn't created until the
-                      // GLBResourceWriter::Flush member function is called
-
-      // get GLB string from ostringstream
-      std::shared_ptr<std::ostream> stream_ =
-          glbResourceWriter->GetOutputBuffer(filePath);
-      std::ostream *streamPtr_ = stream_.get();
-      std::ostringstream *ossPtr_ = (std::ostringstream *)(streamPtr_);
-
-      std::string str = ossPtr_->str();
+      // Not GLBResourceWriter::Flush: that copies the BIN chunk into a second
+      // stream, which the old code then copied three more times on the way
+      // into `results` — the std::bad_alloc in bldrs-ai/conway#807.
+      // AssembleGlb writes the same bytes straight into the result vector,
+      // freeing the BIN blocks as it goes.
       std::string fileNameOnly =
           std::filesystem::path(filePath).filename().string();
       results.bufferUris.push_back(fileNameOnly);
+      results.buffers.push_back(
+          AssembleGlb(manifest, glbBinaryStream->buffer()));
 
-      std::vector<uint8_t> glbBuffer(str.length());
-      memcpy(glbBuffer.data(), str.c_str(), str.length());
-      results.buffers.push_back( glbBuffer );
+      const std::vector<uint8_t> &glbBuffer = results.buffers.back();
 
       // write file
       if (outputFile) {
@@ -2067,7 +2065,8 @@ ConwayGeometryProcessor::GeometryToGltf(
 
         if (outfile.is_open()) {
           // Write the data from the stream to the file
-          outfile << str;
+          outfile.write(reinterpret_cast<const char *>(glbBuffer.data()),
+                        static_cast<std::streamsize>(glbBuffer.size()));
 
           // Check if the file was written to successfully
           if (outfile.fail()) {
@@ -2087,21 +2086,20 @@ ConwayGeometryProcessor::GeometryToGltf(
       filePath += ".gltf";
 
       // with the new StreamWriter, we must grab each output buffer
-      // (ostringstream) and write it to the disk
+      // (a BlockStream) and write it to the disk
       for (int bufferUrlIndex = 0; bufferUrlIndex < results.bufferUris.size();
            bufferUrlIndex++) {
         std::string bufferUri_ = results.bufferUris[bufferUrlIndex];
 
+        // Every stream the cache hands out comes from StreamWriter, which
+        // makes BlockStreams (ConwayGeometryProcessor.h).
         std::shared_ptr<std::ostream> stream_ =
             genericResourceWriter.GetOutputBuffer(bufferUri_);
-        std::ostream *streamPtr_ = stream_.get();
-        std::ostringstream *ossPtr_ = (std::ostringstream *)(streamPtr_);
+        BlockStream *blockStream = static_cast<BlockStream *>(stream_.get());
 
-        std::string str = ossPtr_->str();
-        std::vector<uint8_t> gltfBuffer(str.length());
-        memcpy(gltfBuffer.data(), str.c_str(), str.length());
+        results.buffers.push_back(DrainToVector(blockStream->buffer()));
 
-        results.buffers.push_back(gltfBuffer);
+        const std::vector<uint8_t> &gltfBuffer = results.buffers.back();
 
         if (outputFile) {
           std::ofstream outfile(bufferUri_);  // Open the file for writing
@@ -2110,7 +2108,8 @@ ConwayGeometryProcessor::GeometryToGltf(
             printf("Writing: %s\n", bufferUri_.c_str());
 
             // Write the data from the stream to the file
-            outfile << str;
+            outfile.write(reinterpret_cast<const char *>(gltfBuffer.data()),
+                          static_cast<std::streamsize>(gltfBuffer.size()));
 
             // Check if the file was written to successfully
             if (outfile.fail()) {
