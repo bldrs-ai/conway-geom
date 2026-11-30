@@ -7,6 +7,23 @@ local webCores  = "Math.max(navigator.hardwareConcurrency - 1, 1)"
 -- target exports the same list; edit it here only.
 local exportedRuntimeMethods = '-s EXPORTED_RUNTIME_METHODS=["FS, WORKERFS, HEAP8, HEAPU8, HEAP32, HEAPU32, HEAPF32, HEAPF64"]'
 
+-- C++ exception handling for every wasm target, at compile AND link (and in
+-- dependencies/wasm/build-dependencies.sh, which builds the draco / manifold /
+-- gltfsdk archives these targets link: every object in a module must use the
+-- same EH, so change the two together). Native wasm exceptions rather than
+-- Emscripten's JS-emulated ones (-fexceptions + -sNO_DISABLE_EXCEPTION_CATCHING,
+-- before bldrs-ai/conway#804): those route every call that may throw inside a
+-- try scope through a JS invoke_* trampoline, ~7% of PSB900's geometry time.
+-- Native EH costs nothing on the non-throwing path. The catch sites in
+-- ConwayGeometryProcessor.cpp and the embind exception surface are unchanged.
+--
+-- Legacy wasm EH, chosen explicitly (it is also emsdk 6's default): it runs on
+-- Chrome 95+, Firefox 100+, Safari 15.2+ and Node 17+, so every runtime conway
+-- ships to. The standardised exnref encoding (-sWASM_LEGACY_EXCEPTIONS=0) needs
+-- Chrome 137 / Firefox 131 / Safari 18.4, and Node 20 (V8 11.3, which conway's
+-- perf-three-* CI jobs run on) cannot load it at all.
+local wasmExceptions = { "-fwasm-exceptions", "-sWASM_LEGACY_EXCEPTIONS=1" }
+
 -- AFTP allocation-telemetry build variant (opt-in): run genie with
 -- CONWAY_ALLOC_TELEMETRY=1 in the environment to compile per-face allocation
 -- counters into the NodeMT module and interpose the system allocator
@@ -649,7 +666,7 @@ project "webifc_native"
         configuration {"linux or macosx or ios or gmake"}
             buildoptions_cpp {
                 "-Wall",
-                "-fexceptions",
+                wasmExceptions,
                 "-DTHRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_CPP",
                 -- TODO(Conor): I want threads for performance reasons.
                 -- "-pthread",
@@ -701,7 +718,7 @@ project "webifc_native"
             "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
             "-s EXPORT_ES6=1",
             "-s MODULARIZE=1",
-            "-sNO_DISABLE_EXCEPTION_CATCHING",
+            wasmExceptions,
             "-lworkerfs.js",
       --      "-pthread"
         }
@@ -733,7 +750,7 @@ project "webifc_native"
             exportedRuntimeMethods,
             "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
             "-lworkerfs.js",
-            "-sNO_DISABLE_EXCEPTION_CATCHING",
+            wasmExceptions,
         --    "-pthread"
         }
     end
@@ -878,7 +895,7 @@ ConwaySourceFiles = {"conway-api.cpp"}
 configuration {"linux or macosx or ios or gmake"}
     buildoptions_cpp {
         "-Wall",
-        "-fexceptions",
+        wasmExceptions,
         "-DTHRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_CPP",
         -- TODO(Conor): I want threads for performance reasons.
 
@@ -935,7 +952,7 @@ linkoptions {
     "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
     "-s EXPORT_ES6=1",
     "-s MODULARIZE=1",
-    "-sNO_DISABLE_EXCEPTION_CATCHING",
+    wasmExceptions,
     "-lworkerfs.js",
 --      "-pthread"
 }
@@ -972,7 +989,7 @@ linkoptions {
     exportedRuntimeMethods,
     "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
     "-lworkerfs.js",
-    "-sNO_DISABLE_EXCEPTION_CATCHING",
+    wasmExceptions,
 }
 if allocTelemetry then
 buildoptions_cpp {
@@ -1127,7 +1144,7 @@ configuration {"windows", "x64", "Release"}
     configuration {"linux or macosx or ios or gmake"}
       buildoptions_cpp {
         "-Wall",
-        "-fexceptions",
+        wasmExceptions,
         "-DTHRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_CPP",
         -- TODO(Conor): I want threads for performance reasons.
         -- "-pthread",
@@ -1182,8 +1199,7 @@ if _ARGS[1] == "profile" and _ARGS[2] ~= nil then
         "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
         "-s EXPORT_ES6=1",
         "-s MODULARIZE=1",
-        "-sNO_DISABLE_EXCEPTION_CATCHING",
-        "-s DISABLE_EXCEPTION_CATCHING=0",
+        wasmExceptions,
     }
 else 
     configuration {"gmake"}
@@ -1211,7 +1227,7 @@ else
         exportedRuntimeMethods,
         "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
         "-lworkerfs.js",
-        "-sNO_DISABLE_EXCEPTION_CATCHING",
+        wasmExceptions,
     }
 end
 
@@ -1356,7 +1372,7 @@ configuration {"linux or macosx or ios or gmake"}
     buildoptions_cpp {
         "-O3",
         "-Wall",
-        "-fexceptions",
+        wasmExceptions,
         "-DTHRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_CPP",
         "-std=c++20",
         "-fexperimental-library",
@@ -1408,8 +1424,7 @@ linkoptions {
     "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
     "-s EXPORT_ES6=1",
     "-s MODULARIZE=1",
-    "-sNO_DISABLE_EXCEPTION_CATCHING",
-    "-s DISABLE_EXCEPTION_CATCHING=0",
+    wasmExceptions,
 }
 else 
 configuration {"gmake"}
@@ -1441,7 +1456,7 @@ linkoptions {
     exportedRuntimeMethods,
     "-s EXPORTED_FUNCTIONS=[\"_malloc, _free\"]",
     "-lworkerfs.js",
-    "-sNO_DISABLE_EXCEPTION_CATCHING",
+    wasmExceptions,
 }
 end
 
