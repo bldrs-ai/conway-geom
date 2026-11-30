@@ -132,4 +132,23 @@ if ! "${OUT}/alloc_telemetry_no_table_test"; then
   STATUS=1
 fi
 
+# The GLB assembly test compares AssembleGlb against the glTF SDK's own
+# GLBResourceWriter::Flush, so it builds the three SDK sources that writer
+# needs alongside it (bldrs-ai/conway#807). They pull in nothing else.
+echo "=== glb_buffer_test ==="
+
+GLTFSDK=external/gltf-sdk/GLTFSDK
+
+"${COMPILER}" -std=c++20 -O1 -DREAL_T_IS_DOUBLE \
+  "${INCLUDES[@]}" -I"${GLTFSDK}/Inc" \
+  test/glb_buffer_test.cpp \
+  "${GLTFSDK}/Source/ResourceWriter.cpp" \
+  "${GLTFSDK}/Source/GLTFResourceWriter.cpp" \
+  "${GLTFSDK}/Source/GLBResourceWriter.cpp" \
+  -o "${OUT}/glb_buffer_test"
+
+if ! "${OUT}/glb_buffer_test"; then
+  STATUS=1
+fi
+
 exit "${STATUS}"
