@@ -220,6 +220,10 @@ void testDrainFreesAndEmpties() {
 
   BlockStream stream;
 
+  check( stream.buffer().size() == 0, "a fresh buffer (no put area yet) has size 0" );
+  check( DrainToVector( stream.buffer() ).empty(), "and drains to nothing" );
+  check( stream.buffer().size() == 0, "and still has size 0 after that drain" );
+
   const std::vector< uint8_t > first = pattern( 100, 21 );
 
   stream.write( reinterpret_cast< const char* >( first.data() ),

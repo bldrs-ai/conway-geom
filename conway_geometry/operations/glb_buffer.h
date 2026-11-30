@@ -77,6 +77,13 @@ class BlockStreambuf : public std::streambuf {
   /** Total bytes written so far. */
   size_t size() const {
 
+    // No put area before the first byte, and none again after drainInto():
+    // both pointers are null then. Their difference would be 0 in C++, but
+    // say so rather than lean on that ([expr.add]).
+    if ( pbase() == nullptr ) {
+      return completedBytes_;
+    }
+
     return completedBytes_ + static_cast< size_t >( pptr() - pbase() );
   }
 
