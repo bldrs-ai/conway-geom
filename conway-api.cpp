@@ -1184,6 +1184,8 @@ EMSCRIPTEN_BINDINGS(my_module) {
       .function("getTriangleCount", &conway::geometry::Geometry::GetTriangleCount)
       .function("reify", &conway::geometry::Geometry::Reify)
       .function("clearReification", &conway::geometry::Geometry::ClearReification)
+      .function("releaseTopology", &conway::geometry::Geometry::ReleaseTopology)
+      .function("isTopologyReleased", &conway::geometry::Geometry::IsTopologyReleased)
       .function("GetIndexData", &conway::geometry::Geometry::GetIndexData)
       .function("GetIndexDataSize",
                 &conway::geometry::Geometry::GetIndexDataSize)

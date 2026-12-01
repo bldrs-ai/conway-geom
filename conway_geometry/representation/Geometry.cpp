@@ -32,6 +32,8 @@ VertexWelder welder;
 
 void Geometry::ReverseFace( uint32_t index ) {
 
+  RequireTopology( "ReverseFace" );
+
   Triangle& triangle = triangles[ index ];
 
   std::swap( triangle.vertices[ 0 ], triangle.vertices[ 2 ] );
@@ -51,6 +53,8 @@ void Geometry::ReverseFace( uint32_t index ) {
 }
 
 void Geometry::ReverseFaces() {
+
+  RequireTopology( "ReverseFaces" );
 
   for ( Triangle& triangle : triangles ) {
 
@@ -73,6 +77,8 @@ void Geometry::ReverseFaces() {
 }
 
 void Geometry::EnableConnectivity() {
+
+  RequireTopology( "EnableConnectivity" );
 
   if ( !hasConnectivity_ ) {
 
@@ -110,6 +116,10 @@ void Geometry::Reify( const glm::dvec3& offset ) {
 
     return;
   }
+
+  // A released geometry can serve the stream it has, at the offset it was
+  // built for, and nothing else: rebuilding needs the canonical form.
+  RequireTopology( "Reify" );
 
   previousReificationOffset_ = offset;
 
@@ -440,6 +450,38 @@ uint32_t Geometry::GetVertexData() {
   return (uint32_t)(size_t)floatVertexData_.data();
 }
 
+void Geometry::ReleaseTopology() {
+
+  if ( topologyReleased_ ) {
+
+    return;
+  }
+
+  // Build the stream first: after this nothing could. Reify() also welds and
+  // drops degenerate triangles, so the counts recorded below are the ones the
+  // stream was built from — GetTriangleCount() then equals
+  // GetIndexDataSize() / 3, as it does on an unreleased reified geometry.
+  Reify( previousReificationOffset_ );
+
+  releasedVertexCount_   = static_cast< uint32_t >( vertices.size() );
+  releasedTriangleCount_ = static_cast< uint32_t >( triangles.size() );
+
+  bvh.reset();
+
+  ClearConnectivity();
+
+  // Swap with empties rather than clear() + shrink_to_fit(): shrink_to_fit is
+  // a non-binding request, and the point of this function is the bytes.
+  std::unordered_map< uint64_t, uint32_t >().swap( edge_map );
+  std::vector< Edge >().swap( edges );
+  std::vector< TriangleEdges >().swap( triangle_edges );
+  std::vector< glm::dvec3 >().swap( vertices );
+  std::vector< Triangle >().swap( triangles );
+  std::vector< glm::vec3 >().swap( corner_normals );
+
+  topologyReleased_ = true;
+}
+
 std::string Geometry::GeometryToObj(
   const std::string& preamble) {
   
@@ -529,6 +571,9 @@ void Geometry::AppendWithScalingTransform(
     double scz,
     const glm::dvec3& origin ) {
 
+  RequireTopology( "AppendWithScalingTransform" );
+  geom.RequireTopology( "AppendWithScalingTransform (source)" );
+
   ClearReification();
 
   bvh.reset();
@@ -571,6 +616,13 @@ void Geometry::AppendWithScalingTransform(
 }
 
 void Geometry::Cleanup( bool forSubtract ) {
+
+  // Every CSG operand passes through here before the kernel reads it
+  // (BoolSubtract), so this is the gate that stops a released geometry from
+  // entering a boolean as an empty operand — which the kernel would otherwise
+  // report only as "bool aborted due to empty first operand" and a missing
+  // result (bldrs-ai/conway#818).
+  RequireTopology( "Cleanup" );
 
   // CSG preparation. The boolean that follows clips triangles and synthesises
   // new ones along the intersection curve, and those have no face to inherit an
@@ -624,6 +676,8 @@ glm::dvec3 Geometry::Normalize() {
 
     return normalizedCentre_;
   }
+
+  RequireTopology( "Normalize" );
 
   // An empty geometry's AABB is the inverted default box, whose centre() is
   // -inf on every axis. There is nothing to shift and no centre to report, so
@@ -685,6 +739,9 @@ glm::dvec3 Geometry::Normalize() {
 }
 
 void Geometry::AppendGeometry( const Geometry &geom ) {
+
+  RequireTopology( "AppendGeometry" );
+  geom.RequireTopology( "AppendGeometry (source)" );
 
   bool hasConnectivity = hasConnectivity_;
 
@@ -804,11 +861,15 @@ uint32_t Geometry::GetAllocationSize() const {
 
 void Geometry::ExtractVertices( const ParseBuffer& buffer ) {
 
+  RequireTopology( "ExtractVertices" );
+
   parse_vector( buffer.range(), vertices );
 
 }
 
 void Geometry::ExtractTriangles( const ParseBuffer& buffer ) {
+
+  RequireTopology( "ExtractTriangles" );
 
   bool hasConnectivity = hasConnectivity_;
 
@@ -857,6 +918,8 @@ uint32_t Geometry::GetVertexDataSize() {
 
 box3 Geometry::GetAABB() const {
 
+  RequireTopology( "GetAABB" );
+
   if ( bvh.has_value() ) {
 
     return bvh->bounds();
@@ -878,6 +941,8 @@ uint32_t Geometry::GetIndexDataSize() { Reify( previousReificationOffset_ ); ret
 
 
 void Geometry::ApplyRescale( const glm::dvec3& scale, const glm::dvec3& origin ) {
+
+  RequireTopology( "ApplyRescale" );
 
   if (halfSpace) {
     halfSpaceOrigin = ( ( halfSpaceOrigin - origin ) * scale ) + origin;
@@ -912,6 +977,8 @@ void Geometry::ApplyRescale( const glm::dvec3& scale, const glm::dvec3& origin )
 }
 
 void Geometry::ApplyTransform( const glm::dmat4& transform ) {
+
+  RequireTopology( "ApplyTransform" );
 
   if (halfSpace) {
     halfSpaceOrigin = transform * glm::dvec4(halfSpaceOrigin, 1);

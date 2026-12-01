@@ -50,7 +50,8 @@ for source in test/*_test.cpp; do
     test/normalize_test.cpp | test/outer_bound_order_test.cpp | \
     test/periodic_u_chart_test.cpp | test/refinement_progress_test.cpp | \
     test/certificate_test.cpp | test/certificate_fuzz_test.cpp | \
-    test/vertex_welder_test.cpp | test/reify_capacity_test.cpp ) ;;
+    test/vertex_welder_test.cpp | test/reify_capacity_test.cpp | \
+    test/release_topology_test.cpp ) ;;
     * ) continue ;;
   esac
 

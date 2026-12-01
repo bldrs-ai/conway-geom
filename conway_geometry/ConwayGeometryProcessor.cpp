@@ -1523,7 +1523,11 @@ ConwayGeometryProcessor::GeometryToGltf(
       for ( conway::geometry::Geometry *componentPtr : geom.components ) {
         conway::geometry::Geometry &component = *componentPtr;
 
-        if ( !component.triangles.empty() ) {
+        // The count, not `triangles` itself: a component whose canonical form
+        // was released (Geometry::ReleaseTopology, bldrs-ai/conway#818) has an
+        // empty `triangles` but still records how many it had, and its stream
+        // is intact. For every other component the two are the same test.
+        if ( component.GetTriangleCount() != 0 ) {
           hasTriangles = true;
           break;
         }
