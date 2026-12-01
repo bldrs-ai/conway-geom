@@ -2030,6 +2030,12 @@ EMSCRIPTEN_BINDINGS(my_module) {
                        &InitializeGeometryProcessor);
   emscripten::function("freeGeometryProcessor", &FreeGeometryProcessor);
   emscripten::function("geometryToObj", &GeometryToObj);
+  // conway#818: refusals of a released geometry's topology, process-wide,
+  // for a consumer that opted into ReleaseTopology to check after its walk.
+  emscripten::function("getReleasedTopologyViolations",
+                       &conway::geometry::Geometry::GetReleasedTopologyViolations);
+  emscripten::function("resetReleasedTopologyViolations",
+                       &conway::geometry::Geometry::ResetReleasedTopologyViolations);
   // take_ownership so embind MOVES the returned ResultsGltf into its wire
   // object. Under the default policy GenericBindingType copies it
   // (`new T(v)`), which briefly holds every GLB buffer twice on the heap —

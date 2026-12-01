@@ -1040,6 +1040,27 @@ export class ConwayGeometry {
   }
 
   /**
+   * How many times a geometry whose canonical topology was released
+   * (`releaseTopology`) was asked for it since the last reset, process-wide
+   * (bldrs-ai/conway#818). Every such request also throws, but the throw
+   * reaches JS as a native wasm exception whose message is unreadable and
+   * that conway's item catches log generically; this count is what a
+   * consumer that opted into releases checks after its walk.
+   *
+   * @return {number} The count, or 0 on an engine without the counter.
+   */
+  releasedTopologyViolations(): number {
+    return this.wasmModule?.getReleasedTopologyViolations?.() ?? 0
+  }
+
+  /**
+   * Zero {@link releasedTopologyViolations}, at the start of a walk.
+   */
+  resetReleasedTopologyViolations(): void {
+    this.wasmModule?.resetReleasedTopologyViolations?.()
+  }
+
+  /**
    * Frees the geometry processor
    */
   destroy() {

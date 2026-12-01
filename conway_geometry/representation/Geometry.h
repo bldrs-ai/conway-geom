@@ -10,6 +10,7 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include <atomic>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -206,16 +207,19 @@ struct Geometry {
    * answered from the stream without changing output.
    *
    * So a released geometry is not silently empty. Everything that would read
-   * the canonical form throws `std::logic_error` instead (see
-   * RequireTopology): Reify() when it would have to rebuild, ClearReification
+   * the canonical form counts the refusal and throws `std::logic_error`
+   * instead (see RequireTopology): Reify() when it would have to rebuild, ClearReification
    * (which would destroy the only copy left), Normalize() on a geometry not
    * yet normalized, GetPoint(), GetAABB(), the transforms and appends (as
    * source or target), Cleanup() — the gate every CSG operand passes before
-   * the kernel — and the rest of the mutators reachable from embind. What
-   * keeps working: the stream and its accessors, GeometryToObj, the
-   * vertex/triangle counts (recorded here), IsEmpty, Clone (the copy is
-   * released too), and GetAllocationSize, which now reports the smaller
-   * footprint.
+   * the kernel — the rest of the mutators reachable from embind, and in
+   * ConwayGeometryProcessor the face appends (AddFaceToGeometry*,
+   * StageFaceToGeometry*, on a released target) and the module-level
+   * GeometryToObj, which reads the canonical arrays. What keeps working: the
+   * stream and its accessors, this class's GeometryToObj (built from the
+   * stream), the vertex/triangle counts (recorded here), IsEmpty, Clone (the
+   * copy is released too), and GetAllocationSize, which now counts the vertex
+   * stream alone.
    *
    * Idempotent. Irreversible: the only way back is to rebuild the geometry.
    */
@@ -225,15 +229,44 @@ struct Geometry {
   bool IsTopologyReleased() const { return topologyReleased_; }
 
   /**
-   * Throw if the canonical form has been released. The one place the
-   * diagnostic is worded, so every guarded entry point names itself and the
-   * issue the same way.
+   * Refusals RequireTopology() has made since the last reset, process-wide.
+   *
+   * The throw is how a guarded entry point stops, but it is not how anyone
+   * finds out: JS receives a native wasm exception whose message it cannot
+   * read (EXPORT_EXCEPTION_HANDLING_HELPERS is off), and conway's item-level
+   * catches log it as a generic extraction error, so a wrong release would
+   * show only as a digest change. The counter survives every catch, so a
+   * consumer that opted into releases can check it after its walk and fail
+   * outright (bldrs-ai/conway#818). Atomic because tessellation runs on pool
+   * threads in the MT build, though no guarded entry point is reached there
+   * today.
+   */
+  static inline std::atomic< uint32_t > releasedTopologyViolations{ 0 };
+
+  /** @return How many times a released geometry's topology was asked for. */
+  static uint32_t GetReleasedTopologyViolations() {
+
+    return releasedTopologyViolations.load();
+  }
+
+  /** Zero the counter, at the start of a walk that will check it. */
+  static void ResetReleasedTopologyViolations() {
+
+    releasedTopologyViolations.store( 0 );
+  }
+
+  /**
+   * Throw if the canonical form has been released, counting the refusal
+   * first. The one place the diagnostic is worded, so every guarded entry
+   * point names itself and the issue the same way.
    *
    * @param caller The entry point asking, for the message.
    */
   void RequireTopology( const char* caller ) const {
 
     if ( topologyReleased_ ) {
+
+      releasedTopologyViolations.fetch_add( 1 );
 
       throw std::logic_error(
         std::string( "Geometry::" ) + caller +

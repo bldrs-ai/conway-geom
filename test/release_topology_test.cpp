@@ -11,12 +11,15 @@
  *      would have read without the release (and GeometryToObj, which the
  *      regression digest hashes, is the same string).
  *   2. The bytes actually go: the canonical vectors are empty with no capacity
- *      left, and GetAllocationSize() says so.
+ *      left, and GetAllocationSize() (which counts the vertex stream, never
+ *      the index stream) says so.
  *   3. Nothing reads a released geometry as if it were empty. Every entry point
  *      that needs the canonical form throws instead — the alternative is a
  *      boolean with an "empty" operand, which the CSG kernel reports only as a
- *      warning and a missing result. The counts survive the release, so a
- *      caller asking "is there anything here" (the GLB writer) still gets yes.
+ *      warning and a missing result. Each refusal is also counted, because the
+ *      throw's message never reaches JS and a consumer needs a signal it can
+ *      fail on. The counts survive the release, so a caller asking "is there
+ *      anything here" (the GLB writer) still gets yes.
  *
  * Standalone by design, matching reify_capacity_test.cpp: includes
  * Geometry.cpp directly and stubs the two AABBTree symbols it references; the
@@ -162,7 +165,7 @@ void bytesAreFreed() {
   check( !geometry.bvh.has_value(), "the BVH is gone" );
   check(
     geometry.GetAllocationSize() < before && geometry.GetAllocationSize() == stream,
-    "GetAllocationSize reports the stream alone" );
+    "GetAllocationSize reports the vertex stream alone" );
 }
 
 void countsSurvive() {
@@ -219,6 +222,8 @@ void canonicalReadersThrow() {
 
   shift[ 3 ] = glm::dvec4( 1, 0, 0, 1 );
 
+  Geometry::ResetReleasedTopologyViolations();
+
   checkThrows( [&]() { geometry.Reify( glm::dvec3( 0.5, 0, 0 ) ); }, "Reify at a new offset" );
   checkThrows( [&]() { geometry.ClearReification(); }, "ClearReification" );
   checkThrows( [&]() { geometry.Normalize(); }, "Normalize" );
@@ -237,6 +242,10 @@ void canonicalReadersThrow() {
   checkThrows( [&]() { geometry.ReverseFaces(); }, "ReverseFaces" );
   checkThrows( [&]() { geometry.MakeBVH(); }, "MakeBVH" );
 
+  check(
+    Geometry::GetReleasedTopologyViolations() == 15,
+    "each of the 15 refusals was counted" );
+
   // The guards refused before mutating: the stream is still served.
   check( !geometry.GetVertexStream().empty(), "the stream survives the refusals" );
 
@@ -249,6 +258,19 @@ void canonicalReadersThrow() {
   normalized.ReleaseTopology();
 
   check( normalized.Normalize() == centre, "Normalize after normalizing still returns the centre" );
+
+  // Reads that are allowed are not counted, and the reset zeroes it.
+  uint32_t before = Geometry::GetReleasedTopologyViolations();
+
+  normalized.GetVertexStream();
+  normalized.GetVertexCount();
+  normalized.GeometryToObj( "" );
+
+  check( Geometry::GetReleasedTopologyViolations() == before, "allowed reads are not counted" );
+
+  Geometry::ResetReleasedTopologyViolations();
+
+  check( Geometry::GetReleasedTopologyViolations() == 0, "the reset zeroes the counter" );
 }
 
 }  // namespace

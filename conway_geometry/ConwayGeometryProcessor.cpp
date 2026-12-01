@@ -669,6 +669,12 @@ namespace {
 
 void ConwayGeometryProcessor::AddFaceToGeometrySimple(
   ParamsAddFaceToGeometrySimple& parameters, Geometry &geometry) {
+
+  // Outside the per-face try below on purpose: that catch logs and moves on,
+  // and appending into a released target is a caller error, not a bad face
+  // (bldrs-ai/conway#818).
+  geometry.RequireTopology( "AddFaceToGeometrySimple (target)" );
+
   AllocTelemetryScope telemetryScope( AllocSite::AdvancedFace );
 
   // Instrumented for the same reason as the advanced path: this one drops
@@ -721,6 +727,10 @@ void ConwayGeometryProcessor::AddFaceToGeometrySimple(
 
 void ConwayGeometryProcessor::AddFaceToGeometry(
     ParamsAddFaceToGeometry& parameters, Geometry &geometry) {
+
+  // Outside the per-face try below, as in AddFaceToGeometrySimple.
+  geometry.RequireTopology( "AddFaceToGeometry (target)" );
+
   AllocTelemetryScope telemetryScope( AllocSite::AdvancedFace );
 
   // A face that contributes nothing is recoverable information, and until
@@ -841,6 +851,10 @@ namespace {
 
 void ConwayGeometryProcessor::StageFaceToGeometry(
     ParamsAddFaceToGeometry& parameters, Geometry& geometry) {
+
+  // At enqueue, where the caller is still on the stack, rather than in the
+  // flush (bldrs-ai/conway#818). StageFaceToGeometrySimple delegates here.
+  geometry.RequireTopology( "StageFaceToGeometry (target)" );
 
   stagedFaceJobs_.push_back(
       StagedFaceJob{ std::move( parameters ), &geometry } );
@@ -2179,6 +2193,11 @@ ConwayGeometryProcessor::GeometryToGltf(
 std::string ConwayGeometryProcessor::GeometryToObj(
     const conway::geometry::Geometry &geom, size_t &offset,
     glm::dmat4 transform ) {
+
+  // Built from the canonical arrays, unlike Geometry::GeometryToObj, so a
+  // released geometry would come out as an empty OBJ (bldrs-ai/conway#818).
+  geom.RequireTopology( "ConwayGeometryProcessor::GeometryToObj" );
+
   std::string obj;
   obj.reserve( geom.vertices.size() * 32 + geom.triangles.size() * 32);  // preallocate memory
 
