@@ -10,7 +10,9 @@
 #pragma once
 
 #include <glm/glm.hpp>
+#include <atomic>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -106,7 +108,15 @@ struct Geometry {
 
   uint32_t GetAllocationSize() const;
 
-  bool IsEmpty() const { return triangles.empty() || vertices.empty(); } 
+  bool IsEmpty() const {
+
+    if ( topologyReleased_ ) {
+
+      return releasedTriangleCount_ == 0 || releasedVertexCount_ == 0;
+    }
+
+    return triangles.empty() || vertices.empty();
+  }
 
   Geometry() {}
 
@@ -118,7 +128,12 @@ struct Geometry {
 
   box3 GetAABB() const;
 
-  const glm::dvec3& GetPoint( uint32_t index ) const { return vertices[ index ]; }
+  const glm::dvec3& GetPoint( uint32_t index ) const {
+
+    RequireTopology( "GetPoint" );
+
+    return vertices[ index ];
+  }
 
   void ReverseFace( uint32_t index );
   void ReverseFaces();
@@ -160,8 +175,105 @@ struct Geometry {
    * @return The subtracted centre.
    */
   glm::dvec3 Normalize();
-  uint32_t GetVertexCount() const { return static_cast< uint32_t >( vertices.size() ); }
-  uint32_t GetTriangleCount() const { return static_cast< uint32_t >( triangles.size() ); }
+  /**
+   * The canonical vertex and triangle counts. Still the canonical counts after
+   * ReleaseTopology(): they are recorded at the release, so a caller that only
+   * asks "is there anything here" (the GLB writer, the compat layer's empty
+   * checks) keeps its answer instead of reading a released geometry as empty.
+   */
+  uint32_t GetVertexCount() const {
+
+    return topologyReleased_ ?
+      releasedVertexCount_ : static_cast< uint32_t >( vertices.size() );
+  }
+
+  uint32_t GetTriangleCount() const {
+
+    return topologyReleased_ ?
+      releasedTriangleCount_ : static_cast< uint32_t >( triangles.size() );
+  }
+
+  /**
+   * Free the canonical form — `vertices`, `triangles`, the connectivity, the
+   * analytic corner normals and the BVH — and keep only the reified stream,
+   * reifying first if that has not happened yet (bldrs-ai/conway#818).
+   *
+   * A retained geometry is otherwise stored twice: once canonical (`dvec3`
+   * vertices plus `Triangle`s, ~273 MB on PSB900) and once as the float stream
+   * a consumer reads (~333 MB). Once the caller knows nothing will need the
+   * canonical form again, this drops the first copy. The caller has to know:
+   * the canonical form is what CSG, re-reification at a new offset,
+   * `Normalize()`, transforms and appends read, and none of them can be
+   * answered from the stream without changing output.
+   *
+   * So a released geometry is not silently empty. Everything that would read
+   * the canonical form counts the refusal and throws `std::logic_error`
+   * instead (see RequireTopology): Reify() when it would have to rebuild, ClearReification
+   * (which would destroy the only copy left), Normalize() on a geometry not
+   * yet normalized, GetPoint(), GetAABB(), the transforms and appends (as
+   * source or target), Cleanup() — the gate every CSG operand passes before
+   * the kernel — the rest of the mutators reachable from embind, and in
+   * ConwayGeometryProcessor the face appends (AddFaceToGeometry*,
+   * StageFaceToGeometry*, on a released target) and the module-level
+   * GeometryToObj, which reads the canonical arrays. What keeps working: the
+   * stream and its accessors, this class's GeometryToObj (built from the
+   * stream), the vertex/triangle counts (recorded here), IsEmpty, Clone (the
+   * copy is released too), and GetAllocationSize, which now counts the vertex
+   * stream alone.
+   *
+   * Idempotent. Irreversible: the only way back is to rebuild the geometry.
+   */
+  void ReleaseTopology();
+
+  /** @return Whether ReleaseTopology() has run on this geometry. */
+  bool IsTopologyReleased() const { return topologyReleased_; }
+
+  /**
+   * Refusals RequireTopology() has made since the last reset, process-wide.
+   *
+   * The throw is how a guarded entry point stops, but it is not how anyone
+   * finds out: JS receives a native wasm exception whose message it cannot
+   * read (EXPORT_EXCEPTION_HANDLING_HELPERS is off), and conway's item-level
+   * catches log it as a generic extraction error, so a wrong release would
+   * show only as a digest change. The counter survives every catch, so a
+   * consumer that opted into releases can check it after its walk and fail
+   * outright (bldrs-ai/conway#818). Atomic because tessellation runs on pool
+   * threads in the MT build, though no guarded entry point is reached there
+   * today.
+   */
+  static inline std::atomic< uint32_t > releasedTopologyViolations{ 0 };
+
+  /** @return How many times a released geometry's topology was asked for. */
+  static uint32_t GetReleasedTopologyViolations() {
+
+    return releasedTopologyViolations.load();
+  }
+
+  /** Zero the counter, at the start of a walk that will check it. */
+  static void ResetReleasedTopologyViolations() {
+
+    releasedTopologyViolations.store( 0 );
+  }
+
+  /**
+   * Throw if the canonical form has been released, counting the refusal
+   * first. The one place the diagnostic is worded, so every guarded entry
+   * point names itself and the issue the same way.
+   *
+   * @param caller The entry point asking, for the message.
+   */
+  void RequireTopology( const char* caller ) const {
+
+    if ( topologyReleased_ ) {
+
+      releasedTopologyViolations.fetch_add( 1 );
+
+      throw std::logic_error(
+        std::string( "Geometry::" ) + caller +
+        ": the canonical topology was released (ReleaseTopology, "
+        "bldrs-ai/conway#818); only the reified stream remains" );
+    }
+  }
   void ApplyTransform( const glm::dmat4x4& transform );
 
   void ApplyRescale( const glm::dvec3& scale, const glm::dvec3& origin = glm::dvec3( 0 ) );
@@ -220,6 +332,8 @@ struct Geometry {
 
   /** Construct a BVH for this. */
   AABBTree& MakeBVH() {
+
+    RequireTopology( "MakeBVH" );
 
     if ( !bvh.has_value() ) {
       bvh.emplace( *this );
@@ -464,6 +578,10 @@ struct Geometry {
 
   void ClearReification() {
 
+    // The stream is the only copy a released geometry has left, and nothing
+    // could rebuild it (bldrs-ai/conway#818).
+    RequireTopology( "ClearReification" );
+
     floatVertexData_.clear();
     floatVertexData_.shrink_to_fit();
     indexData_.clear();
@@ -480,6 +598,16 @@ struct Geometry {
   bool isReified_       = false;
   bool cleanedUp_       = false;
   bool normalized_      = false;
+
+  /**
+   * Set by ReleaseTopology(), cleared only by Clear(). While set, `vertices`,
+   * `triangles`, the connectivity, `corner_normals` and `bvh` are empty and
+   * the reified stream is the geometry's only content; the two counts are
+   * what the canonical form held at the release (bldrs-ai/conway#818).
+   */
+  bool     topologyReleased_      = false;
+  uint32_t releasedVertexCount_   = 0;
+  uint32_t releasedTriangleCount_ = 0;
 
   /**
    * The centre Normalize() subtracted from the vertices, meaningful only while
@@ -523,6 +651,12 @@ inline void Geometry::MakeTriangle( uint32_t a, uint32_t b, uint32_t c, uint32_t
 }
 
 inline void Geometry::Clear() {
+
+  // Clear() empties both forms, so a released geometry becomes an ordinary
+  // empty one; reset first, or the ClearReification() below would refuse.
+  topologyReleased_      = false;
+  releasedVertexCount_   = 0;
+  releasedTriangleCount_ = 0;
 
   bvh.reset();
 

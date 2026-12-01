@@ -41,4 +41,24 @@ export interface GeometryObject extends Deletable {
   reify( offset: Vector3 ): void
 
   clearReification(): void
+
+  /**
+   * Free the canonical form (vertices, triangles, connectivity, corner
+   * normals, BVH) and keep only the reified stream, reifying first
+   * (bldrs-ai/conway#818). Irreversible.
+   *
+   * After it, the stream accessors, `dumpToOBJ`, the vertex/triangle counts,
+   * `clone` and `getAllocationSize` keep working; everything that reads the
+   * canonical form — `reify` at a new offset, `clearReification`,
+   * `normalize` before the geometry was normalized, `getPoint`,
+   * `applyTransform`, the appends, and any CSG that takes this as an
+   * operand — throws rather than reading an empty geometry. Call it only
+   * where nothing can need the canonical form again.
+   *
+   * Optional because an engine built before the method existed lacks it.
+   */
+  releaseTopology?(): void
+
+  /** @return Whether `releaseTopology` has run on this geometry. */
+  isTopologyReleased?(): boolean
 }
