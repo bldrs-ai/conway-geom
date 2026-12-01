@@ -404,6 +404,29 @@ void Geometry::Reify( const glm::dvec3& offset ) {
       ++outputVertexIndex;
     }
   }
+
+  // Give back the capacity the weld and this reification left reserved
+  // (bldrs-ai/conway#679). A reified geometry is what the model retains, so
+  // spare capacity here stays resident for the rest of the load and, because
+  // the wasm heap is grow-only, raises its high-water as well:
+  //
+  //   - `vertices` keeps the capacity it had BEFORE the weld:
+  //     VertexWelder::weld resize()s it down to the unique set, and resize()
+  //     never releases. On PSB900 that was 672 MB reserved for 134 MB of
+  //     welded vertices (10,758 geometries each holding a 2,176-vertex
+  //     buffer).
+  //   - `floatVertexData_` is reserved above at 3 floats per triangle but
+  //     receives 6 per output vertex, so push_back grows past it
+  //     geometrically: 278 MB reserved for 202 MB on PSB900.
+  //
+  // shrink_to_fit moves the elements without changing a value, so output and
+  // digests are unaffected, and it is a no-op when capacity already equals
+  // size, so a re-reification pays nothing. It runs before GetVertexData()
+  // hands out floatVertexData_.data(), so no pointer already handed out is
+  // invalidated. Pinned by test/reify_capacity_test.cpp.
+  vertices.shrink_to_fit();
+  triangles.shrink_to_fit();
+  floatVertexData_.shrink_to_fit();
 }
 
 uint32_t Geometry::GetVertexData() {
