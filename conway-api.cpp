@@ -45,6 +45,106 @@ conway::geometry::ConwayGeometryProcessor::ResultsGltf GeometryToGltf(
   return results;
 }
 
+/**
+ * The result of a glTF / GLB export, held natively and read through views.
+ *
+ * `geometryToGltf` returns `ResultsGltf` as an embind value_object, and every
+ * value_object field is converted under the default return policy: reading
+ * `buffers` copies the whole vector of buffers (`new T(v)`), and embind's
+ * register_vector `get` then copies the one buffer twice more (into the
+ * `std::optional` it returns, and again when that becomes a JS handle). For
+ * one ~1.34 GB GLB that is three more buffer-sized allocations on the 4 GB
+ * wasm32 heap next to the one the writer built, and they threw std::bad_alloc
+ * (bldrs-ai/conway#833, the same shape as #807).
+ *
+ * This class is returned as an owned handle (unique_ptr), so the writer's
+ * buffers are moved into it once and never copied: `bytes(i)` is a
+ * typed_memory_view over buffer i's storage.
+ *
+ * A view's lifetime differs by build, and misuse fails silently in both:
+ *  - Single-threaded build (growable memory, non-growable ArrayBuffer): any
+ *    wasm memory growth detaches the view's ArrayBuffer, its byteLength reads
+ *    0, and `fs.writeFileSync` then writes an EMPTY file without throwing.
+ *    `uri(i)` can grow memory (its std::string return mallocs); `bytes`,
+ *    `byteLength`, `size` and `success` do not allocate. So read `uri(i)` and
+ *    `byteLength(i)` first, then `bytes(i)`, check the view's length against
+ *    `byteLength(i)`, and write before the next call into wasm.
+ *  - pthread build (SharedArrayBuffer memory, never detached): the view stays
+ *    readable after growth, but after `delete()` it points at freed memory
+ *    that may be reused, again without an error.
+ *
+ * An index outside [0, size()) throws a JS RangeError rather than returning
+ * an empty view, which would be written as an empty file.
+ */
+class GltfOutput {
+ public:
+  explicit GltfOutput(
+      conway::geometry::ConwayGeometryProcessor::ResultsGltf&& results)
+      : results_(std::move(results)) {}
+
+  bool success() const { return results_.success; }
+
+  /**
+   * Number of buffers. When success() this is also the number of uris; a
+   * failed export can hold a uri without its buffer.
+   */
+  size_t size() const { return results_.buffers.size(); }
+
+  std::string uri(size_t index) const {
+    if (index >= results_.bufferUris.size()) {
+      throwRange("uri", index, results_.bufferUris.size());
+    }
+
+    return results_.bufferUris[index];
+  }
+
+  size_t byteLength(size_t index) const {
+    checkBuffer("byteLength", index);
+    return results_.buffers[index].size();
+  }
+
+  /** A zero-copy view of buffer `index`; see the class comment for lifetime. */
+  emscripten::val bytes(size_t index) const {
+    checkBuffer("bytes", index);
+
+    const std::vector<uint8_t>& buffer = results_.buffers[index];
+
+    return emscripten::val(
+        emscripten::typed_memory_view(buffer.size(), buffer.data()));
+  }
+
+ private:
+  void checkBuffer(const char* method, size_t index) const {
+    if (index >= results_.buffers.size()) {
+      throwRange(method, index, results_.buffers.size());
+    }
+  }
+
+  [[noreturn]] static void throwRange(
+      const char* method, size_t index, size_t size) {
+    emscripten::val::global("RangeError")
+        .new_(emscripten::val(std::string("GltfOutput.") + method + ": index " +
+                              std::to_string(index) + " out of range (size " +
+                              std::to_string(size) + ")"))
+        .throw_();
+  }
+
+  conway::geometry::ConwayGeometryProcessor::ResultsGltf results_;
+};
+
+/**
+ * GeometryToGltf, returning the result as an owned GltfOutput handle instead
+ * of a value_object, so its buffers reach JS without a copy (conway#833).
+ */
+std::unique_ptr<GltfOutput> GeometryToGltfOutput(
+    std::vector<conway::geometry::GeometryCollection>& geoms,
+    std::vector<conway::geometry::Material>& materials, bool isGlb,
+    bool outputDraco, std::string filePath, size_t offset, size_t count) {
+  return std::make_unique<GltfOutput>(GeometryToGltf(
+      geoms, materials, isGlb, outputDraco, std::move(filePath), offset,
+      count));
+}
+
 std::string GeometryToObj(conway::geometry::Geometry geom, size_t offset) {
   if (processor) {
     return processor->GeometryToObj(geom, offset, NormalizeMat);
@@ -2045,6 +2145,14 @@ EMSCRIPTEN_BINDINGS(my_module) {
   // read under the default policy.
   emscripten::function("geometryToGltf", &GeometryToGltf,
                        emscripten::return_value_policy::take_ownership());
+  // The zero-copy variant (conway#833): see GltfOutput.
+  emscripten::class_<GltfOutput>("GltfOutput")
+      .function("success", &GltfOutput::success)
+      .function("size", &GltfOutput::size)
+      .function("uri", &GltfOutput::uri)
+      .function("byteLength", &GltfOutput::byteLength)
+      .function("bytes", &GltfOutput::bytes);
+  emscripten::function("geometryToGltfOutput", &GeometryToGltfOutput);
   emscripten::function("getAxis1Placement", &GetAxis1Placement);
   emscripten::function("getAxis2Placement2D", &GetAxis2Placement2D);
   emscripten::function("getAxis2Placement3D", &GetAxis2Placement3D);
