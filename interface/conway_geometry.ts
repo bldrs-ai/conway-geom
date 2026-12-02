@@ -42,7 +42,7 @@ import { ParamsGetRevolvedAreaSolid } from './parameters/params_get_revolved_are
 import { ParamsGetBooleanResult } from './parameters/params_get_boolean_result'
 import { ParamsRelVoidSubtract } from './parameters/params_rel_void_subtract'
 import { NativeTransform3x3, NativeTransform4x4 } from './native_transform'
-import { ResultsGltf } from './results_gltf'
+import { GltfOutput, ResultsGltf } from './results_gltf'
 import { ParamsAxis1Placement3D } from './parameters/params_axis_1_placement_3D'
 import { ParamsGetAxis2Placement2D } from './parameters/params_get_axis_2_placement_2D'
 import { ParamsAxis2Placement3D } from './parameters/params_axis_2_placement_3D'
@@ -977,6 +977,38 @@ export class ConwayGeometry {
       geometryCount: number = geometry.size()):
     ResultsGltf {
     return this.wasmModule.geometryToGltf(
+        geometry,
+        materials,
+        isGlb,
+        outputDraco,
+        fileUri,
+        geometryOffset,
+        geometryCount)
+  }
+
+  /**
+   * Like toGltf, but the result stays native and its buffers are read through
+   * zero-copy views (conway#833). The caller must `delete()` the result.
+   *
+   * @param geometry Vector of native geometry collection objects
+   * @param materials Vector of native materials indexed by geometry
+   * @param isGlb  boolean if the output should be a single GLB file
+   * @param outputDraco boolean should the output use Draco compression
+   * @param fileUri string of base name for output files
+   * @param geometryOffset The offset into the geometry vector to use to start
+   * @param geometryCount The number of geometry collections to write
+   * @return {GltfOutput} the owned native result
+   */
+  toGltfOutput(
+      geometry: StdVector<GeometryCollection>,
+      materials: StdVector<MaterialObject>,
+      isGlb: boolean,
+      outputDraco: boolean,
+      fileUri: string,
+      geometryOffset: number = 0,
+      geometryCount: number = geometry.size()):
+    GltfOutput {
+    return this.wasmModule.geometryToGltfOutput(
         geometry,
         materials,
         isGlb,
