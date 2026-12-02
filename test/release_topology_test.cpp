@@ -11,8 +11,8 @@
  *      would have read without the release (and GeometryToObj, which the
  *      regression digest hashes, is the same string).
  *   2. The bytes actually go: the canonical vectors are empty with no capacity
- *      left, and GetAllocationSize() (which counts the vertex stream, never
- *      the index stream) says so.
+ *      left. GetAllocationSize() deliberately does NOT drop: GLB export
+ *      chunks on it, so it keeps reporting the pre-release footprint.
  *   3. Nothing reads a released geometry as if it were empty. Every entry point
  *      that needs the canonical form throws instead — the alternative is a
  *      boolean with an "empty" operand, which the CSG kernel reports only as a
@@ -163,9 +163,11 @@ void bytesAreFreed() {
     geometry.edge_map.empty() && !geometry.HasConnectivity(),
     "connectivity holds nothing" );
   check( !geometry.bvh.has_value(), "the BVH is gone" );
+  // Unchanged across the release, by design: GLB export chunks on it, and
+  // a released geometry must land in the same chunk it would have.
   check(
-    geometry.GetAllocationSize() < before && geometry.GetAllocationSize() == stream,
-    "GetAllocationSize reports the vertex stream alone" );
+    geometry.GetAllocationSize() == before && before > stream,
+    "GetAllocationSize keeps the pre-release footprint" );
 }
 
 void countsSurvive() {
@@ -204,8 +206,8 @@ void countsSurvive() {
 
   check(
     !geometry.IsTopologyReleased() && geometry.IsEmpty() &&
-    geometry.GetVertexStream().empty(),
-    "Clear() leaves an ordinary empty geometry" );
+    geometry.GetVertexStream().empty() && geometry.GetAllocationSize() == 0,
+    "Clear() leaves an ordinary empty geometry, recorded bytes included" );
 }
 
 void canonicalReadersThrow() {

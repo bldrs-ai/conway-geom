@@ -218,8 +218,9 @@ struct Geometry {
    * GeometryToObj, which reads the canonical arrays. What keeps working: the
    * stream and its accessors, this class's GeometryToObj (built from the
    * stream), the vertex/triangle counts (recorded here), IsEmpty, Clone (the
-   * copy is released too), and GetAllocationSize, which now counts the vertex
-   * stream alone.
+   * copy is released too), and GetAllocationSize, which keeps reporting the
+   * footprint the geometry had before the release (see releasedTopologyBytes_
+   * for why).
    *
    * Idempotent. Irreversible: the only way back is to rebuild the geometry.
    */
@@ -610,6 +611,21 @@ struct Geometry {
   uint32_t releasedTriangleCount_ = 0;
 
   /**
+   * What `vertices`, `triangles`, `edges` and `triangle_edges` contributed to
+   * GetAllocationSize() at the release, so it keeps reporting the
+   * pre-release footprint (bldrs-ai/conway#818).
+   *
+   * GetAllocationSize() is what GLB export chunks on: GeometryCollection's
+   * currentSize here, and conway's GeometryAggregator against `--maxchunk`.
+   * When it shrank on release, D3D224 (past 1 GiB of allocation) went from
+   * two chunks to one ~1.34 GB GLB, whose buffer copy then failed in the
+   * wasm heap. Chunk boundaries must not depend on whether anything was
+   * released; nothing reads this figure as a residency measure for a
+   * released geometry (conway never combines the release with a budget).
+   */
+  uint32_t releasedTopologyBytes_ = 0;
+
+  /**
    * The centre Normalize() subtracted from the vertices, meaningful only while
    * `normalized_` is set — it is what every later Normalize() call reports, so
    * repeated calls place the geometry consistently.
@@ -657,6 +673,7 @@ inline void Geometry::Clear() {
   topologyReleased_      = false;
   releasedVertexCount_   = 0;
   releasedTriangleCount_ = 0;
+  releasedTopologyBytes_ = 0;
 
   bvh.reset();
 
