@@ -466,6 +466,14 @@ void Geometry::ReleaseTopology() {
   releasedVertexCount_   = static_cast< uint32_t >( vertices.size() );
   releasedTriangleCount_ = static_cast< uint32_t >( triangles.size() );
 
+  // The canonical half of GetAllocationSize(), by the same size-based count,
+  // so the figure is unchanged across the release (releasedTopologyBytes_).
+  releasedTopologyBytes_ = static_cast< uint32_t >(
+    byteSize( vertices ) +
+    byteSize( triangles ) +
+    byteSize( edges ) +
+    byteSize( triangle_edges ) );
+
   bvh.reset();
 
   ClearConnectivity();
@@ -855,7 +863,8 @@ uint32_t Geometry::GetAllocationSize() const {
       byteSize( vertices ) +
       byteSize( triangles ) +
       byteSize( edges ) +
-      byteSize( triangle_edges ) );
+      byteSize( triangle_edges ) +
+      releasedTopologyBytes_ );
 }
 
 
