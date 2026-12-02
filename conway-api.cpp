@@ -50,17 +50,31 @@ conway::geometry::ConwayGeometryProcessor::ResultsGltf GeometryToGltf(
  *
  * `geometryToGltf` returns `ResultsGltf` as an embind value_object, and every
  * value_object field is converted under the default return policy: reading
- * `buffers` copies the whole vector of buffers, and embind's register_vector
- * `get` copies one buffer again. For one ~1.34 GB GLB that is two more
- * buffer-sized allocations on the 4 GB wasm32 heap next to the one the writer
- * built, and the second of them threw std::bad_alloc (bldrs-ai/conway#833,
- * the same shape as #807).
+ * `buffers` copies the whole vector of buffers (`new T(v)`), and embind's
+ * register_vector `get` then copies the one buffer twice more (into the
+ * `std::optional` it returns, and again when that becomes a JS handle). For
+ * one ~1.34 GB GLB that is three more buffer-sized allocations on the 4 GB
+ * wasm32 heap next to the one the writer built, and they threw std::bad_alloc
+ * (bldrs-ai/conway#833, the same shape as #807).
  *
  * This class is returned as an owned handle (unique_ptr), so the writer's
  * buffers are moved into it once and never copied: `bytes(i)` is a
- * typed_memory_view over buffer i's storage. A view is only valid until the
- * handle is deleted, and only until wasm memory next grows (the view's
- * ArrayBuffer is detached then), so read it before calling back into wasm.
+ * typed_memory_view over buffer i's storage.
+ *
+ * A view's lifetime differs by build, and misuse fails silently in both:
+ *  - Single-threaded build (growable memory, non-growable ArrayBuffer): any
+ *    wasm memory growth detaches the view's ArrayBuffer, its byteLength reads
+ *    0, and `fs.writeFileSync` then writes an EMPTY file without throwing.
+ *    `uri(i)` can grow memory (its std::string return mallocs); `bytes`,
+ *    `byteLength`, `size` and `success` do not allocate. So read `uri(i)` and
+ *    `byteLength(i)` first, then `bytes(i)`, check the view's length against
+ *    `byteLength(i)`, and write before the next call into wasm.
+ *  - pthread build (SharedArrayBuffer memory, never detached): the view stays
+ *    readable after growth, but after `delete()` it points at freed memory
+ *    that may be reused, again without an error.
+ *
+ * An index outside [0, size()) throws a JS RangeError rather than returning
+ * an empty view, which would be written as an empty file.
  */
 class GltfOutput {
  public:
@@ -70,25 +84,28 @@ class GltfOutput {
 
   bool success() const { return results_.success; }
 
-  /** Number of buffers, which is also the number of uris. */
+  /**
+   * Number of buffers. When success() this is also the number of uris; a
+   * failed export can hold a uri without its buffer.
+   */
   size_t size() const { return results_.buffers.size(); }
 
   std::string uri(size_t index) const {
-    return index < results_.bufferUris.size() ? results_.bufferUris[index]
-                                              : std::string();
+    if (index >= results_.bufferUris.size()) {
+      throwRange("uri", index, results_.bufferUris.size());
+    }
+
+    return results_.bufferUris[index];
   }
 
   size_t byteLength(size_t index) const {
-    return index < results_.buffers.size() ? results_.buffers[index].size()
-                                           : 0;
+    checkBuffer("byteLength", index);
+    return results_.buffers[index].size();
   }
 
-  /** A zero-copy view of buffer `index`; an empty view when out of range. */
+  /** A zero-copy view of buffer `index`; see the class comment for lifetime. */
   emscripten::val bytes(size_t index) const {
-    if (index >= results_.buffers.size()) {
-      return emscripten::val(
-          emscripten::typed_memory_view<uint8_t>(0, nullptr));
-    }
+    checkBuffer("bytes", index);
 
     const std::vector<uint8_t>& buffer = results_.buffers[index];
 
@@ -97,6 +114,21 @@ class GltfOutput {
   }
 
  private:
+  void checkBuffer(const char* method, size_t index) const {
+    if (index >= results_.buffers.size()) {
+      throwRange(method, index, results_.buffers.size());
+    }
+  }
+
+  [[noreturn]] static void throwRange(
+      const char* method, size_t index, size_t size) {
+    emscripten::val::global("RangeError")
+        .new_(emscripten::val(std::string("GltfOutput.") + method + ": index " +
+                              std::to_string(index) + " out of range (size " +
+                              std::to_string(size) + ")"))
+        .throw_();
+  }
+
   conway::geometry::ConwayGeometryProcessor::ResultsGltf results_;
 };
 
