@@ -170,6 +170,36 @@ void bytesAreFreed() {
     "GetAllocationSize keeps the pre-release footprint" );
 }
 
+void allocationIdentityIsPostReify() {
+
+  printf( "GetAllocationSize is kept as it was after reification, not before\n" );
+
+  // Unreified soup: the release's own Reify() welds 12 vertices to 4, so the
+  // figure a pre-reify reader saw is larger than what the release keeps.
+  Geometry unreified = makeSoupTetrahedron();
+
+  uint32_t beforeReify = unreified.GetAllocationSize();
+
+  unreified.ReleaseTopology();
+
+  // The same geometry reified first, as conway's add() does.
+  Geometry reified = makeSoupTetrahedron();
+
+  reified.Reify();
+
+  uint32_t afterReify = reified.GetAllocationSize();
+
+  reified.ReleaseTopology();
+
+  check(
+    reified.GetAllocationSize() == afterReify,
+    "reified before the release: the figure is unchanged" );
+  check(
+    unreified.GetAllocationSize() == afterReify &&
+    unreified.GetAllocationSize() != beforeReify,
+    "not reified before: it lands on the post-reify figure, not the one first read" );
+}
+
 void countsSurvive() {
 
   printf( "a released geometry is not read as empty\n" );
@@ -281,6 +311,7 @@ int main() {
 
   streamIsUnchanged();
   bytesAreFreed();
+  allocationIdentityIsPostReify();
   countsSurvive();
   canonicalReadersThrow();
 

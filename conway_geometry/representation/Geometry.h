@@ -620,8 +620,21 @@ struct Geometry {
    * When it shrank on release, D3D224 (past 1 GiB of allocation) went from
    * two chunks to one ~1.34 GB GLB, whose buffer copy then failed in the
    * wasm heap. Chunk boundaries must not depend on whether anything was
-   * released; nothing reads this figure as a residency measure for a
-   * released geometry (conway never combines the release with a budget).
+   * released.
+   *
+   * The identity is with the size AFTER reification: ReleaseTopology()
+   * reifies first, and Reify() welds and drops degenerate triangles, which
+   * shrinks `vertices` and `triangles`. So it equals what a reader saw before
+   * the release only if that reader also saw a reified geometry. conway's
+   * IfcModelGeometry.add() reifies on add, so every size it reads is
+   * post-weld; a consumer that read sizes before reifying (a future STEP
+   * opt-in, say) would see the figure fall at the release by the weld's
+   * share. Pinned by release_topology_test.
+   *
+   * It also means GetAllocationSize() deliberately OVERSTATES a released
+   * geometry's resident bytes by this much. That is why the release must not
+   * be combined with a residency budget (conway never does): the budget
+   * would keep charging bytes that are gone.
    */
   uint32_t releasedTopologyBytes_ = 0;
 
