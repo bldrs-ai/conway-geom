@@ -1489,8 +1489,10 @@ void conway::geometry::CSGMesher::triangulate(
 
       double e0v0 = predicates::adaptive::orient2d( &e00.x, &e01.x, &e10.x );
       double e0v1 = predicates::adaptive::orient2d( &e00.x, &e01.x, &e11.x );
-      double e1v0 = predicates::adaptive::orient2d( &e10.x, &e01.x, &e00.x );
-      double e1v1 = predicates::adaptive::orient2d( &e10.x, &e01.x, &e01.x );
+      // The second edge is e10-e11. These two read e10-e01 until conway-geom#229,
+      // and e1v1 tested e01 against a line through itself, so it was always 0.
+      double e1v0 = predicates::adaptive::orient2d( &e10.x, &e11.x, &e00.x );
+      double e1v1 = predicates::adaptive::orient2d( &e10.x, &e11.x, &e01.x );
 
       auto edge1 = std::find( edges_.begin(), edges_.end(), constraintError.e1() );
       auto edge2 = std::find( edges_.begin(), edges_.end(), constraintError.e2() );

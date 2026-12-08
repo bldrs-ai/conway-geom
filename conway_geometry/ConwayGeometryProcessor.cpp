@@ -218,7 +218,8 @@ namespace {
 Geometry ConwayGeometryProcessor::BoolSubtract(
     std::vector<Geometry> &firstGeoms,
     std::vector<Geometry> &secondGeoms,
-    bool isSubtractOperand ) {
+    bool isSubtractOperand,
+    CSG::Operation operation ) {
 
   // The single entry point for CSG/boolean composition (RelVoidSubtract and
   // GetBooleanResult both funnel here), and the other half of the call graph
@@ -247,7 +248,7 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
     {
       AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-      csg.run( CSG::Operation::SUBTRACTION, firstGeoms[ 0 ], secondGeoms[ 0 ], resultMesh, 0 );
+      csg.run( operation, firstGeoms[ 0 ], secondGeoms[ 0 ], resultMesh, 0 );
     }
 
     return resultMesh;
@@ -263,9 +264,23 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
       firstGeom.Cleanup();
     }
 
+    // Each operand list is the union of its pieces. A difference or a union
+    // therefore folds over the second list: ( f - s1 ) - s2, ( f + s1 ) + s2.
+    // An intersection does not fold, because ( f & s1 ) & s2 would keep only
+    // what all the pieces share; f & ( s1 + s2 ) is ( f & s1 ) + ( f & s2 ),
+    // so each piece is intersected with the untouched first operand and the
+    // parts are appended (conway-geom#228).
+    const bool intersecting = operation == CSG::Operation::INTERSECTION;
+
     Geometry result = firstGeom;
+    Geometry intersectionParts;
 
     for ( auto &secondGeom : secondGeoms ) {
+
+      if ( intersecting ) {
+
+        result = firstGeom;
+      }
 
       {
         AllocTagScope prepTag( AllocSite::CsgOperandPrep );
@@ -356,7 +371,7 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
         {
           AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-          csg.run( CSG::Operation::SUBTRACTION, result, newSecond, newResult, 0 );
+          csg.run( operation, result, newSecond, newResult, 0 );
         }
 
         result = std::move( newResult );
@@ -368,11 +383,21 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
         {
           AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-          csg.run( CSG::Operation::SUBTRACTION, result, secondGeom, newResult, 0 );
+          csg.run( operation, result, secondGeom, newResult, 0 );
         }
 
         result = std::move( newResult );
       }
+
+      if ( intersecting ) {
+
+        intersectionParts.AppendGeometry( result );
+      }
+    }
+
+    if ( intersecting ) {
+
+      result = std::move( intersectionParts );
     }
 
     if ( firstGeoms.size() == 1 ) {
@@ -400,7 +425,8 @@ Geometry ConwayGeometryProcessor::RelVoidSubtract(
     return resultGeometry;
   }
 
-  resultGeometry = BoolSubtract( parameters.flatFirstMesh, parameters.flatSecondMesh, false );
+  resultGeometry = BoolSubtract(
+    parameters.flatFirstMesh, parameters.flatSecondMesh, false, CSG::Operation::SUBTRACTION );
 
   glm::dmat4 combinedMatrix =
        glm::inverse(parameters.parentMatrix);// * glm::translate(originFirstMesh);
@@ -474,8 +500,23 @@ Geometry ConwayGeometryProcessor::GetBooleanResult(
     return resultGeometry;
   }
 
-  resultGeometry =
-    BoolSubtract(parameters->flatFirstMesh, parameters->flatSecondMesh, parameters->isSubtractOperand );
+  // operatorType carries IfcBooleanOperator's ordinal (UNION 0, INTERSECTION 1,
+  // DIFFERENCE 2), which is CSG::Operation's numbering too. Anything else is
+  // treated as a difference, the value the field defaults to. Until
+  // conway-geom#228 the field was never read and every result was a difference.
+  CSG::Operation operation = CSG::Operation::SUBTRACTION;
+
+  if ( parameters->operatorType == static_cast< int >( CSG::Operation::UNION ) ) {
+
+    operation = CSG::Operation::UNION;
+
+  } else if ( parameters->operatorType == static_cast< int >( CSG::Operation::INTERSECTION ) ) {
+
+    operation = CSG::Operation::INTERSECTION;
+  }
+
+  resultGeometry = BoolSubtract(
+    parameters->flatFirstMesh, parameters->flatSecondMesh, parameters->isSubtractOperand, operation );
 
   return resultGeometry;
 }
