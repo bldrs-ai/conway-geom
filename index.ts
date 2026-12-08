@@ -5,6 +5,7 @@
    is expected that this should be maintained - CS */
 
 //xport * from './interface/AABB'
+export * from './interface/boolean_diagnostics'
 export * from './interface/bound_3D_object'
 export * from './interface/conway_geometry'
 export * from './interface/curve_object'

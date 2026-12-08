@@ -57,6 +57,7 @@
 #include "operations/glb_buffer.h"
 // #include "representation/IfcGeometry.h"
 #include "csg/csg.h"
+#include "operations/mesh_closure.h"
 #include "representation/Geometry.h"
 #include "structures/parse_buffer.h"
 
@@ -138,6 +139,14 @@ class ConwayGeometryProcessor {
                         std::vector<Geometry>& secondGroups,
                         bool isSubtractOperand,
                         CSG::Operation operation);
+
+  // BoolSubtract's body. BoolSubtract itself only adds the optional
+  // closed-mesh measurement around it (operations/mesh_closure.h), so call
+  // BoolSubtract, not this, or the composition goes uncounted.
+  Geometry ComposeBoolean(std::vector<Geometry>& firstGroups,
+                          std::vector<Geometry>& secondGroups,
+                          bool isSubtractOperand,
+                          CSG::Operation operation);
   Geometry BoolSubtractLegacy(const std::vector<Geometry>& firstGeoms,
                               std::vector<Geometry>& secondGeoms);
 
