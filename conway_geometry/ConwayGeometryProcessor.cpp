@@ -221,6 +221,45 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
     bool isSubtractOperand,
     CSG::Operation operation ) {
 
+  if ( !booleanDiagnosticsEnabled() ) {
+
+    return ComposeBoolean( firstGeoms, secondGeoms, isSubtractOperand, operation );
+  }
+
+  // Operands are measured BEFORE composition because ComposeBoolean's
+  // Cleanup() rewrites them in place; the exact-position weld in
+  // measureMeshClosure is what makes a pre-Cleanup (per-face vertex) operand
+  // measurable. A half-space is open by construction and says nothing about
+  // input quality, so it is left out.
+  bool operandsClosed = true;
+
+  for ( const std::vector<Geometry>* operands : { &firstGeoms, &secondGeoms } ) {
+
+    for ( const Geometry& operand : *operands ) {
+
+      if ( !operand.halfSpace &&
+           !measureMeshClosure( operand.vertices, operand.triangles ).closed() ) {
+
+        operandsClosed = false;
+      }
+    }
+  }
+
+  Geometry result = ComposeBoolean( firstGeoms, secondGeoms, isSubtractOperand, operation );
+
+  recordBooleanComposition(
+    operandsClosed,
+    measureMeshClosure( result.vertices, result.triangles ) );
+
+  return result;
+}
+
+Geometry ConwayGeometryProcessor::ComposeBoolean(
+    std::vector<Geometry> &firstGeoms,
+    std::vector<Geometry> &secondGeoms,
+    bool isSubtractOperand,
+    CSG::Operation operation ) {
+
   // The single entry point for CSG/boolean composition (RelVoidSubtract and
   // GetBooleanResult both funnel here), and the other half of the call graph
   // conway#637 asks about. The unit is one boolean composition -- which may
@@ -269,8 +308,49 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
     // An intersection does not fold, because ( f & s1 ) & s2 would keep only
     // what all the pieces share; f & ( s1 + s2 ) is ( f & s1 ) + ( f & s2 ),
     // so each piece is intersected with the untouched first operand and the
-    // parts are appended (conway-geom#228).
+    // parts are unioned (conway-geom#228). Unioned, not appended: second
+    // pieces may overlap, and then so do the parts.
+    //
+    // Today only RelVoidSubtract passes more than one piece per list, and it
+    // always subtracts; GetBooleanResult passes one of each. The union and
+    // intersection handling of several pieces is here so the function does
+    // what its signature says, not because a caller reaches it yet.
     const bool intersecting = operation == CSG::Operation::INTERSECTION;
+
+    // A union's second list is folded into the FIRST first-piece only. Run
+    // against every first piece, as a difference must be, it would emit one
+    // copy of each second piece per first piece. The remaining first pieces
+    // are unioned into the running result instead.
+    if ( operation == CSG::Operation::UNION && &firstGeom != &firstGeoms[ 0 ] ) {
+
+      if ( firstGeom.IsEmpty() ) {
+
+        continue;
+      }
+
+      if ( finalResult.IsEmpty() ) {
+
+        finalResult = firstGeom;
+        continue;
+      }
+
+      Geometry merged;
+
+      {
+        AllocTagScope prepTag( AllocSite::CsgOperandPrep );
+
+        finalResult.Cleanup();
+      }
+
+      {
+        AllocTagScope kernelTag( AllocSite::CsgKernel );
+
+        csg.run( CSG::Operation::UNION, finalResult, firstGeom, merged, 0 );
+      }
+
+      finalResult = std::move( merged );
+      continue;
+    }
 
     Geometry result = firstGeom;
     Geometry intersectionParts;
@@ -391,7 +471,29 @@ Geometry ConwayGeometryProcessor::BoolSubtract(
 
       if ( intersecting ) {
 
-        intersectionParts.AppendGeometry( result );
+        if ( intersectionParts.IsEmpty() ) {
+
+          intersectionParts = std::move( result );
+        }
+        else if ( !result.IsEmpty() ) {
+
+          Geometry merged;
+
+          {
+            AllocTagScope prepTag( AllocSite::CsgOperandPrep );
+
+            intersectionParts.Cleanup();
+            result.Cleanup();
+          }
+
+          {
+            AllocTagScope kernelTag( AllocSite::CsgKernel );
+
+            csg.run( CSG::Operation::UNION, intersectionParts, result, merged, 0 );
+          }
+
+          intersectionParts = std::move( merged );
+        }
       }
     }
 

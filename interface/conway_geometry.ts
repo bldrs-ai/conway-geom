@@ -1,4 +1,5 @@
 
+import { BooleanDiagnostics } from './boolean_diagnostics'
 import { Bound3DObject } from './bound_3D_object'
 import { CurveObject } from './curve_object'
 import { GeometryCollection } from './geometry_collection'
@@ -514,6 +515,39 @@ export class ConwayGeometry {
       this.wasmModule.dumpAllocTelemetry(label)
       this.wasmModule.resetAllocTelemetry()
     }
+  }
+
+  /**
+   * Turn the closed-mesh check on boolean results on or off (conway-geom
+   * operations/mesh_closure.h). Off by default: it welds and hashes every
+   * operand and result, so only diagnostic runs (CLI, regression) enable it.
+   * No-op on a wasm built before the check existed.
+   *
+   * @param enabled Whether boolean compositions are measured from now on.
+   */
+  setBooleanDiagnostics(enabled: boolean): void {
+    if (typeof this.wasmModule.setBooleanDiagnostics === 'function') {
+      this.wasmModule.setBooleanDiagnostics(enabled)
+    }
+  }
+
+  /**
+   * Read the boolean closed-mesh totals accumulated since the last call,
+   * then reset them, so one call per model gives per-model numbers.
+   *
+   * @return {BooleanDiagnostics | undefined} The totals, or undefined on a
+   * wasm built before the check existed.
+   */
+  takeBooleanDiagnostics(): BooleanDiagnostics | undefined {
+    if (typeof this.wasmModule.getBooleanDiagnostics !== 'function') {
+      return undefined
+    }
+
+    const totals = this.wasmModule.getBooleanDiagnostics() as BooleanDiagnostics
+
+    this.wasmModule.resetBooleanDiagnostics()
+
+    return totals
   }
 
   /**

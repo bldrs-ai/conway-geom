@@ -418,6 +418,23 @@ void ResetAllocTelemetryBinding() {
   conway::ResetAllocTelemetry();
 }
 
+/**
+ * The closed-mesh check on boolean results (operations/mesh_closure.h). Off
+ * by default; the CLI and regression runs enable it, read the totals once
+ * per model, and reset.
+ */
+void SetBooleanDiagnosticsBinding(bool enabled) {
+  conway::geometry::setBooleanDiagnosticsEnabled(enabled);
+}
+
+conway::geometry::BooleanDiagnostics GetBooleanDiagnosticsBinding() {
+  return conway::geometry::getBooleanDiagnostics();
+}
+
+void ResetBooleanDiagnosticsBinding() {
+  conway::geometry::resetBooleanDiagnostics();
+}
+
 std::vector<glm::dvec3> createVertexVector(uintptr_t verticesArray_,
   size_t length) {
   const double* verticesArray = reinterpret_cast<double*>(verticesArray_);
@@ -2201,6 +2218,19 @@ EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("hasScalableAllocator", &HasScalableAllocator);
   emscripten::function("dumpAllocTelemetry", &DumpAllocTelemetryBinding);
   emscripten::function("resetAllocTelemetry", &ResetAllocTelemetryBinding);
+  emscripten::value_object<conway::geometry::BooleanDiagnostics>("BooleanDiagnostics")
+      .field("compositions", &conway::geometry::BooleanDiagnostics::compositions)
+      .field("openOperandCompositions",
+             &conway::geometry::BooleanDiagnostics::openOperandCompositions)
+      .field("openResults", &conway::geometry::BooleanDiagnostics::openResults)
+      .field("openResultsFromClosedOperands",
+             &conway::geometry::BooleanDiagnostics::openResultsFromClosedOperands)
+      .field("resultOpenEdges", &conway::geometry::BooleanDiagnostics::resultOpenEdges)
+      .field("resultNonManifoldEdges",
+             &conway::geometry::BooleanDiagnostics::resultNonManifoldEdges);
+  emscripten::function("setBooleanDiagnostics", &SetBooleanDiagnosticsBinding);
+  emscripten::function("getBooleanDiagnostics", &GetBooleanDiagnosticsBinding);
+  emscripten::function("resetBooleanDiagnostics", &ResetBooleanDiagnosticsBinding);
   emscripten::function("getRectangleProfileCurve", &GetRectangleProfileCurve);
   emscripten::function("getIdentityTransform", &getIdentityTransform);
   emscripten::function("multiplyNativeMatrices", &multiplyNativeMatrices);
