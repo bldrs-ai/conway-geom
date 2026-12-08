@@ -56,6 +56,7 @@
 #include "operations/geometry_utils.h"
 #include "operations/glb_buffer.h"
 // #include "representation/IfcGeometry.h"
+#include "csg/csg.h"
 #include "representation/Geometry.h"
 #include "structures/parse_buffer.h"
 
@@ -130,9 +131,13 @@ class ConwayGeometryProcessor {
     IfcComposedMesh ifcPresentationMesh;
   };
 
+  // The one entry point for boolean composition. Named for the operation it
+  // always ran until conway-geom#228; `operation` now selects it, and
+  // RelVoidSubtract passes SUBTRACTION.
   Geometry BoolSubtract(std::vector<Geometry>& firstGroups,
                         std::vector<Geometry>& secondGroups,
-                        bool isSubtractOperand);
+                        bool isSubtractOperand,
+                        CSG::Operation operation);
   Geometry BoolSubtractLegacy(const std::vector<Geometry>& firstGeoms,
                               std::vector<Geometry>& secondGeoms);
 
