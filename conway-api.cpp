@@ -11,6 +11,7 @@
 #include "utilities/buffer_parse.h"
 #include "structures/parse_buffer.h"
 #include "conway_geometry/ConwayGeometryProcessor.h"
+#include "conway_geometry/operations/manifold_boolean.h"
 #include "conway_geometry/structures/alloc_telemetry.h"
 #include "conway_geometry/structures/tile_pool_api.h"
 #include "logging/Logger.h"
@@ -177,6 +178,16 @@ conway::geometry::Geometry GetSweptDiskSolid(
   conway::geometry::ConwayGeometryProcessor::ParamsGetSweptDiskSolid& parameters) {
     if (processor) {
       return processor->getSweptDiskSolid(parameters);
+    }
+
+    conway::geometry::Geometry geom;
+    return geom;
+  }
+
+conway::geometry::Geometry GetSweptAreaWithReference(
+  conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference& parameters) {
+    if (processor) {
+      return processor->getSweptAreaWithReference(parameters);
     }
 
     conway::geometry::Geometry geom;
@@ -429,6 +440,34 @@ void SetBooleanDiagnosticsBinding(bool enabled) {
 
 conway::geometry::BooleanDiagnostics GetBooleanDiagnosticsBinding() {
   return conway::geometry::getBooleanDiagnostics();
+}
+
+// Kill switch for cutting openings through prism hosts in 2D
+// (conway_geometry/operations/prism_openings.h); on by default.
+void SetPrismOpeningFastPathBinding(bool enabled) {
+  conway::geometry::prism_openings::setEnabled(enabled);
+}
+
+// [hosts cut, openings cut] by the prism-openings path, then reset.
+std::vector<uint32_t> TakePrismOpeningCountsBinding() {
+  const auto counts = conway::geometry::prism_openings::takeCounts();
+  return { counts.first, counts.second };
+}
+
+// The Manifold boolean experiment (operations/manifold_boolean.h); off by
+// default.
+void SetManifoldBooleansBinding(bool enabled) {
+  conway::geometry::manifold_boolean::setEnabled(enabled);
+}
+
+// [calls Manifold answered, calls it refused], then reset.
+std::vector<uint32_t> TakeManifoldBooleanCountsBinding() {
+  std::vector<uint32_t> counts = {
+    conway::geometry::manifold_boolean::usedCount(),
+    conway::geometry::manifold_boolean::refusedCount(),
+  };
+  conway::geometry::manifold_boolean::resetCounts();
+  return counts;
 }
 
 void ResetBooleanDiagnosticsBinding() {
@@ -2049,6 +2088,13 @@ EMSCRIPTEN_BINDINGS(my_module) {
     .field("circleSegments", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptDiskSolid::circleSegments)
     .field("scalingFactor", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptDiskSolid::scalingFactor);
 
+  emscripten::value_object<conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference>(
+    "ParamsGetSweptAreaWithReference")
+    .field("profile", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::profile)
+    .field("directrix", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::directrix)
+    .field("reference", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::reference)
+    .field("crossWithTangent", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::crossWithTangent);
+
   emscripten::value_object<conway::geometry::IfcTrimmingSelect>(
       "TrimmingSelect")
       .field("hasParam", &conway::geometry::IfcTrimmingSelect::hasParam)
@@ -2231,6 +2277,10 @@ EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("setBooleanDiagnostics", &SetBooleanDiagnosticsBinding);
   emscripten::function("getBooleanDiagnostics", &GetBooleanDiagnosticsBinding);
   emscripten::function("resetBooleanDiagnostics", &ResetBooleanDiagnosticsBinding);
+  emscripten::function("setPrismOpeningFastPath", &SetPrismOpeningFastPathBinding);
+  emscripten::function("takePrismOpeningCounts", &TakePrismOpeningCountsBinding);
+  emscripten::function("setManifoldBooleans", &SetManifoldBooleansBinding);
+  emscripten::function("takeManifoldBooleanCounts", &TakeManifoldBooleanCountsBinding);
   emscripten::function("getRectangleProfileCurve", &GetRectangleProfileCurve);
   emscripten::function("getIdentityTransform", &getIdentityTransform);
   emscripten::function("multiplyNativeMatrices", &multiplyNativeMatrices);
@@ -2256,6 +2306,8 @@ EMSCRIPTEN_BINDINGS(my_module) {
   &resizeVectorVectorDouble, emscripten::allow_raw_pointers());
   emscripten::function("getSweptDiskSolid",
   &GetSweptDiskSolid, emscripten::allow_raw_pointers());
+  emscripten::function("getSweptAreaWithReference",
+  &GetSweptAreaWithReference, emscripten::allow_raw_pointers());
 
   // Geometry tile pool (demand-driven residency — see tile_pool_api.h).
   emscripten::function("initGeometryTilePool", &InitGeometryTilePool);

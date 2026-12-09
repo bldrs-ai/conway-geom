@@ -49,6 +49,7 @@ import { ParamsGetAxis2Placement2D } from './parameters/params_get_axis_2_placem
 import { ParamsAxis2Placement3D } from './parameters/params_axis_2_placement_3D'
 import { ParamsLocalPlacement } from './parameters/params_local_placement'
 import { ParamsGetSweptDiskSolid } from './parameters/params_get_swept_disk_solid'
+import { ParamsGetSweptAreaWithReference } from './parameters/params_get_swept_area_with_reference'
 import { ParseBuffer } from './parse_buffer'
 import { ParamsGetBlock } from './parameters/params_get_block'
 
@@ -532,6 +533,73 @@ export class ConwayGeometry {
   }
 
   /**
+   * Turn the 2D path for openings through prism hosts on or off (conway-geom
+   * operations/prism_openings.h). On by default; off sends every opening to
+   * the mesh kernel, as before the path existed. No-op on an older wasm.
+   *
+   * @param enabled Whether qualifying openings are cut in 2D.
+   */
+  setPrismOpeningFastPath(enabled: boolean): void {
+    if (typeof this.wasmModule.setPrismOpeningFastPath === 'function') {
+      this.wasmModule.setPrismOpeningFastPath(enabled)
+    }
+  }
+
+  /**
+   * How many hosts the prism-openings path cut, and how many openings
+   * through them, since the last call, then reset.
+   *
+   * @return {{hosts: number, openings: number} | undefined} The counts, or
+   * undefined on an older wasm.
+   */
+  takePrismOpeningCounts(): { hosts: number, openings: number } | undefined {
+    if (typeof this.wasmModule.takePrismOpeningCounts !== 'function') {
+      return undefined
+    }
+
+    const counts = this.wasmModule.takePrismOpeningCounts()
+    const result = { hosts: counts.get(0) as number, openings: counts.get(1) as number }
+
+    counts.delete()
+
+    return result
+  }
+
+  /**
+   * Turn the Manifold boolean experiment on or off (conway-geom
+   * operations/manifold_boolean.h). Off by default. When on, a boolean
+   * whose operands Manifold accepts is computed by Manifold; the rest still
+   * go to the conway kernel. No-op on an older wasm.
+   *
+   * @param enabled Whether Manifold is tried first.
+   */
+  setManifoldBooleans(enabled: boolean): void {
+    if (typeof this.wasmModule.setManifoldBooleans === 'function') {
+      this.wasmModule.setManifoldBooleans(enabled)
+    }
+  }
+
+  /**
+   * How many booleans Manifold answered and refused since the last call,
+   * then reset.
+   *
+   * @return {{used: number, refused: number} | undefined} The counts, or
+   * undefined on an older wasm.
+   */
+  takeManifoldBooleanCounts(): { used: number, refused: number } | undefined {
+    if (typeof this.wasmModule.takeManifoldBooleanCounts !== 'function') {
+      return undefined
+    }
+
+    const counts = this.wasmModule.takeManifoldBooleanCounts()
+    const result = { used: counts.get(0) as number, refused: counts.get(1) as number }
+
+    counts.delete()
+
+    return result
+  }
+
+  /**
    * Read the boolean closed-mesh totals accumulated since the last call,
    * then reset them, so one call per model gives per-model numbers.
    *
@@ -896,6 +964,14 @@ export class ConwayGeometry {
    */
   getSweptDiskSolid(parameters: ParamsGetSweptDiskSolid): GeometryObject {
     const result = this.wasmModule.getSweptDiskSolid(parameters);
+    return result;
+  }
+  /**
+   * @param parameters The profile, directrix and reference direction.
+   * @return {GeometryObject} The swept solid, in the directrix's frame.
+   */
+  getSweptAreaWithReference(parameters: ParamsGetSweptAreaWithReference): GeometryObject {
+    const result = this.wasmModule.getSweptAreaWithReference(parameters);
     return result;
   }
 

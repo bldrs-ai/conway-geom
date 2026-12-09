@@ -1,4 +1,5 @@
 #include "ConwayGeometryProcessor.h"
+#include "operations/manifold_boolean.h"
 
 #include <utility>
 #include <cmath>
@@ -189,10 +190,24 @@ IfcCurve ConwayGeometryProcessor::GetRectangleHollowProfileHole(
   double xdim = parameters.xDim;
   double ydim = parameters.yDim;
 
-  curve = GetRectangleCurve(xdim - parameters.thickness,
-                            ydim - parameters.thickness, parameters.matrix);
+  // The wall is on both sides, so the hole is 2 * WallThickness smaller in
+  // each direction; with one thickness the walls came out half as thick.
+  // Without a placement the caller's matrix is a default-constructed
+  // Glmdmat3, which is not the identity, so use the identity here as
+  // GetRectangleProfileCurve does (roadmap ifc-121, web-ifc fixture
+  // hollow-rectangle).
+  glm::dmat3 placement( 1 );
 
-  curve.Invert();
+  if ( parameters.hasPlacement ) {
+    placement = parameters.matrix;
+  }
+
+  curve = GetRectangleCurve(xdim - 2 * parameters.thickness,
+                            ydim - 2 * parameters.thickness, placement);
+
+  if ( curve.IsCCW() ) {
+    curve.Invert();
+  }
 
   return curve;
 }
@@ -212,6 +227,98 @@ glm::dvec3 CalculateCentroid( const Geometry &geometry ) {
 namespace {
 
   CSG csg;
+
+  // How much a cutter grows, about its bounds' centre, on the retry below.
+  // Large enough to clear the noise exporters leave between an opening and
+  // a hole its host already has (web-ifc's wall-openings fixtures: ~1e-8 of
+  // the opening's size), small enough to be invisible (half a micron on a
+  // metre-wide opening).
+  constexpr double CUTTER_RETRY_SCALE = 1.0 + 1e-6;
+
+  /**
+   * Run one CSG pass; for a difference that comes back open from closed
+   * operands, retry once with the cutter grown slightly.
+   *
+   * The kernel runs with exact predicates and zero tolerance, so a cutter
+   * face lying within rounding noise of a host face (an opening drawn
+   * through a hole the host already models) is resolved as a sliver crossing
+   * that the mesher cannot close, and the result has boundary edges. Growing
+   * the cutter moves those faces clear of the host's, so the crossing is
+   * either a clean cut or none. The retry is kept only if it is closed;
+   * otherwise the first result stands. Cost: one closure count per
+   * difference (a weld and an edge hash over the result, cheaper than the
+   * kernel's own BVH build), and the operand counts and second pass only
+   * when the result is open.
+   */
+  void runCsg(
+      CSG::Operation operation,
+      Geometry& first,
+      Geometry& second,
+      Geometry& output ) {
+
+    // The Manifold experiment (operations/manifold_boolean.h), off by
+    // default: it answers when it accepts both operands, and hands back to
+    // the conway kernel when it does not.
+    if ( manifold_boolean::enabled() && !second.halfSpace ) {
+
+      const manifold::Manifold::OpType manifoldOperation =
+        operation == CSG::Operation::UNION ? manifold::Manifold::OpType::ADD :
+        operation == CSG::Operation::INTERSECTION ? manifold::Manifold::OpType::INTERSECT :
+        manifold::Manifold::OpType::SUBTRACT;
+
+      if ( std::optional< Geometry > result =
+             manifold_boolean::run( manifoldOperation, first, second ) ) {
+
+        output = std::move( *result );
+        return;
+      }
+    }
+
+    csg.run( operation, first, second, output, 0 );
+
+    if ( operation != CSG::Operation::SUBTRACTION || second.halfSpace ||
+         output.IsEmpty() ||
+         measureMeshClosure( output.vertices, output.triangles ).closed() ) {
+
+      return;
+    }
+
+    if ( !measureMeshClosure( first.vertices, first.triangles ).closed() ||
+         !measureMeshClosure( second.vertices, second.triangles ).closed() ) {
+
+      return;
+    }
+
+    Geometry grown = second;
+
+    grown.bvh.reset();
+
+    glm::dvec3 low( std::numeric_limits< double >::max() );
+    glm::dvec3 high( -std::numeric_limits< double >::max() );
+
+    for ( const glm::dvec3& vertex : grown.vertices ) {
+
+      low  = glm::min( low, vertex );
+      high = glm::max( high, vertex );
+    }
+
+    const glm::dvec3 centre = ( low + high ) * 0.5;
+
+    for ( glm::dvec3& vertex : grown.vertices ) {
+
+      vertex = centre + ( vertex - centre ) * CUTTER_RETRY_SCALE;
+    }
+
+    Geometry retry;
+
+    csg.run( operation, first, grown, retry, 0 );
+
+    if ( !retry.IsEmpty() &&
+         measureMeshClosure( retry.vertices, retry.triangles ).closed() ) {
+
+      output = std::move( retry );
+    }
+  }
 
 }
 
@@ -269,6 +376,86 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
 
   //printf( "%s\n", isSubtractOperand ? "sop" : "nop" );
 
+  // Openings through a prism host along its own axis are cut in 2D, all at
+  // once (operations/prism_openings.h); whatever does not qualify goes on to
+  // the kernel below, against that result. Each pass takes at least one
+  // opening, so the recursion ends.
+  if ( operation == CSG::Operation::SUBTRACTION && firstGeoms.size() == 1 &&
+       !firstGeoms[ 0 ].IsEmpty() && prism_openings::enabled() ) {
+
+    prism_openings::Mesh host;
+    std::vector< prism_openings::Mesh > cutters;
+    std::vector< size_t > cutterSource;
+
+    host.vertices = firstGeoms[ 0 ].vertices;
+
+    for ( const Triangle& triangle : firstGeoms[ 0 ].triangles ) {
+      host.triangles.emplace_back(
+        triangle.vertices[ 0 ], triangle.vertices[ 1 ], triangle.vertices[ 2 ] );
+    }
+
+    for ( size_t index = 0; index < secondGeoms.size(); ++index ) {
+
+      const Geometry& second = secondGeoms[ index ];
+
+      if ( second.halfSpace || second.IsEmpty() ) {
+        continue;
+      }
+
+      prism_openings::Mesh& cutter = cutters.emplace_back();
+
+      cutter.vertices = second.vertices;
+
+      for ( const Triangle& triangle : second.triangles ) {
+        cutter.triangles.emplace_back(
+          triangle.vertices[ 0 ], triangle.vertices[ 1 ], triangle.vertices[ 2 ] );
+      }
+
+      cutterSource.push_back( index );
+    }
+
+    prism_openings::Mesh cut;
+    std::vector< bool > taken;
+
+    if ( !cutters.empty() &&
+         prism_openings::cutThroughOpenings( host, cutters, cut, taken ) ) {
+
+      std::vector< Geometry > cutHost( 1 );
+
+      for ( const glm::dvec3& vertex : cut.vertices ) {
+        cutHost[ 0 ].MakeVertex( vertex );
+      }
+
+      for ( const glm::uvec3& triangle : cut.triangles ) {
+        cutHost[ 0 ].MakeTriangle( triangle.x, triangle.y, triangle.z );
+      }
+
+      std::vector< bool > keep( secondGeoms.size(), true );
+
+      for ( size_t i = 0; i < taken.size(); ++i ) {
+
+        if ( taken[ i ] ) {
+          keep[ cutterSource[ i ] ] = false;
+        }
+      }
+
+      std::vector< Geometry > remaining;
+
+      for ( size_t index = 0; index < secondGeoms.size(); ++index ) {
+
+        if ( keep[ index ] ) {
+          remaining.push_back( secondGeoms[ index ] );
+        }
+      }
+
+      if ( remaining.empty() ) {
+        return std::move( cutHost[ 0 ] );
+      }
+
+      return ComposeBoolean( cutHost, remaining, isSubtractOperand, operation );
+    }
+  }
+
   if ( firstGeoms.size() == 1 && secondGeoms.size() == 1 && !secondGeoms[ 0 ].halfSpace ) {
     
     Geometry resultMesh;
@@ -287,7 +474,7 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
     {
       AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-      csg.run( operation, firstGeoms[ 0 ], secondGeoms[ 0 ], resultMesh, 0 );
+      runCsg( operation, firstGeoms[ 0 ], secondGeoms[ 0 ], resultMesh );
     }
 
     return resultMesh;
@@ -463,7 +650,7 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
         {
           AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-          csg.run( operation, result, secondGeom, newResult, 0 );
+          runCsg( operation, result, secondGeom, newResult );
         }
 
         result = std::move( newResult );
@@ -1240,22 +1427,31 @@ IfcCurve ConwayGeometryProcessor::getPolyCurve(
 
 IfcProfile ConwayGeometryProcessor::transformProfile(
     ParamsTransformProfile *parameters) {
-  if (!parameters->profile.isComposite) {
-    for (uint32_t i = 0; i < parameters->profile.curve.points.size(); i++) {
-      parameters->profile.curve.points[i] =
-          parameters->transformation *
-          glm::dvec3(parameters->profile.curve.points[i].x,
-                     parameters->profile.curve.points[i].y, 1);
+  // An IfcDerivedProfileDef's operator applies to the whole parent profile,
+  // its holes included. Transforming only the outer curve left the holes
+  // where they were, so a scaled profile with voids put its outer boundary
+  // on top of a hole and failed to triangulate (web-ifc fixture
+  // derived-profile/ifc4-derived-hole, roadmap ifc-121).
+  const glm::dmat3 &transformation = parameters->transformation;
+
+  auto transformCurve = [&transformation](IfcCurve &curve) {
+    for (auto &point : curve.points) {
+      point = transformation * glm::dvec3(point.x, point.y, 1);
     }
+  };
+
+  auto transformOne = [&transformCurve](IfcProfile &profile) {
+    transformCurve(profile.curve);
+    for (auto &hole : profile.holes) {
+      transformCurve(hole);
+    }
+  };
+
+  if (!parameters->profile.isComposite) {
+    transformOne(parameters->profile);
   } else {
-    for (uint32_t j = 0; j < parameters->profile.profiles.size(); j++) {
-      for (uint32_t i = 0;
-           i < parameters->profile.profiles[j].curve.points.size(); i++) {
-        parameters->profile.profiles[j].curve.points[i] =
-            parameters->transformation *
-            glm::dvec3(parameters->profile.profiles[j].curve.points[i].x,
-                       parameters->profile.profiles[j].curve.points[i].y, 1);
-      }
+    for (auto &part : parameters->profile.profiles) {
+      transformOne(part);
     }
   }
 
@@ -2556,15 +2752,51 @@ Geometry ConwayGeometryProcessor::getPolygonalFaceSetGeometryPacked(
 conway::geometry::Geometry ConwayGeometryProcessor::getSweptDiskSolid(
   const ParamsGetSweptDiskSolid &parameters) {
 
-    IfcCurve directrix = parameters.directrix;
-
+    // The disk is a circle, with a hole when InnerRadius is set, swept with
+    // a parallel-transport frame (SweepWithReference, zero reference). The
+    // SweepCircular path it replaced ignored InnerRadius and left both ends
+    // open (roadmap ifc-121, web-ifc fixtures swept-disk and
+    // composite-curve-params: web-ifc caps and hollows them).
     IfcProfile profile;
 
     profile.curve = GetCircleCurve(parameters.radius, parameters.circleSegments);
 
-    Geometry geom = SweepCircular( parameters.scalingFactor, parameters.closed, profile, parameters.radius, directrix );
+    if ( !profile.curve.IsCCW() ) {
+      profile.curve.Invert();
+    }
 
-    return geom;
+    if ( parameters.innerRadius > 0 && parameters.innerRadius < parameters.radius ) {
+
+      IfcCurve hole = GetCircleCurve(parameters.innerRadius, parameters.circleSegments);
+
+      if ( hole.IsCCW() ) {
+        hole.Invert();
+      }
+
+      profile.holes.push_back( std::move( hole ) );
+    }
+
+    return SweepWithReference( profile, parameters.directrix, glm::dvec3( 0 ), false );
+}
+
+conway::geometry::Geometry ConwayGeometryProcessor::getSweptAreaWithReference(
+  const ParamsGetSweptAreaWithReference &parameters) {
+
+  if ( !parameters.profile.isComposite ) {
+    return SweepWithReference(
+      parameters.profile, parameters.directrix, parameters.reference,
+      parameters.crossWithTangent );
+  }
+
+  Geometry geom;
+
+  for ( const IfcProfile &part : parameters.profile.profiles ) {
+    geom.AppendGeometry( SweepWithReference(
+      part, parameters.directrix, parameters.reference,
+      parameters.crossWithTangent ) );
+  }
+
+  return geom;
 }
 
 conway::geometry::IfcCurve ConwayGeometryProcessor::getIndexedPolyCurve(
@@ -3061,12 +3293,35 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
   int endOffset     = 0;
   bool isTrimmed360 = false;
 
+  // The 3D sampler below places angle a at (cos a, -sin a): it runs the
+  // circle clockwise, and the Cartesian-trim branch is built around that
+  // (its angles are measured to match). A parameter trim is an angle on the
+  // circle's own counter-clockwise parameterisation (ISO 10303-42), so in
+  // 3D it has to be mirrored onto the sampler's angle and walked the other
+  // way. Without this a 3D arc trimmed 270..360 about (1000, 200) came out
+  // from (1000, 400) instead of (1000, 0): mirrored across the placement's
+  // X axis (web-ifc fixture composite-curve-params, roadmap ifc-121).
+  bool sense = parameters.paramsGetIfcTrimmedCurve.senseAgreement;
+  bool mirrored = false;
+
   if (parameters.paramsGetIfcTrimmedCurve.trimExists)
   {
     if (parameters.paramsGetIfcTrimmedCurve.masterRepresentation ==
       IfcTrimmingPreference::PARAMETER) {
       startDegrees = parameters.paramsGetIfcTrimmedCurve.trim1Double;
       endDegrees = parameters.paramsGetIfcTrimmedCurve.trim2Double;
+
+      if (parameters.dimensions != 2) {
+        // Normalising the negated pair below would fold a full span
+        // (0..360) to an empty one, so say it's a full turn first.
+        if (std::abs(endDegrees - startDegrees) >= 360.0 - 1e-9) {
+          isTrimmed360 = true;
+        }
+        startDegrees = -startDegrees;
+        endDegrees = -endDegrees;
+        sense = !sense;
+        mirrored = true;
+      }
 
     }
     else
@@ -3203,7 +3458,7 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
 
   double lengthDegrees = 0;      
 
-  if (parameters.paramsGetIfcTrimmedCurve.senseAgreement)
+  if (sense)
   {
     if (startDegrees > endDegrees)
     {
@@ -3222,7 +3477,9 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
   }
 
   if (isTrimmed360) {
-    lengthDegrees = 360.0;
+    // A mirrored full turn runs the sampler's way round, like its partial
+    // turns; the Cartesian full turn keeps the +360 it always had.
+    lengthDegrees = ( mirrored && !sense ) ? -360.0 : 360.0;
   }
   
   if ( parameters.paramsGetIfcTrimmedCurve.trimExists &&
@@ -3556,29 +3813,26 @@ conway::geometry::Geometry ConwayGeometryProcessor::getRevolvedAreaSolid(
 
   double angle = parameters.angle;
 
-  bool closed = false;
-
   glm::dvec3 pos = parameters.axisPosition;
 
-  IfcCurve directrix = BuildArc(parameters.scalingFactor, pos, axis, angle, parameters.circleSegments);
-  if(glm::distance(directrix.points[0], directrix.points[directrix.points.size() - 1]) < 1.0E-04) //EPS_BIG
-  {
-      closed = true;
-  }
-
+  // Revolve (operations/geometry_utils.h) rotates the profile directly. The
+  // sweep along a BuildArc directrix it replaced returned no triangles when
+  // the axis ran through the arc's position (roadmap ifc-121).
   if (!profile.isComposite)
   {
-      geom = Sweep(parameters.scalingFactor, closed, profile, directrix, axis, false);
+      geom = Revolve(profile, pos, axis, angle, parameters.circleSegments);
   }
   else
   {
       for (uint32_t i = 0; i < profile.profiles.size(); i++)
       {
-          conway::geometry::Geometry geom_t = Sweep(parameters.scalingFactor, closed, profile.profiles[i], directrix, axis, false, false);
-          // geom.AddPart(geom_t);
+          conway::geometry::Geometry geom_t =
+            Revolve(profile.profiles[i], pos, axis, angle, parameters.circleSegments);
           geom.AppendGeometry(geom_t);
       }
   }
+
+  (void)placement;
 
   return geom;
 }
