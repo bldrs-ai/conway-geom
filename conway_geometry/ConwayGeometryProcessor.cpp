@@ -227,6 +227,80 @@ namespace {
 
   CSG csg;
 
+  // How much a cutter grows, about its bounds' centre, on the retry below.
+  // Large enough to clear the noise exporters leave between an opening and
+  // a hole its host already has (web-ifc's wall-openings fixtures: ~1e-8 of
+  // the opening's size), small enough to be invisible (half a micron on a
+  // metre-wide opening).
+  constexpr double CUTTER_RETRY_SCALE = 1.0 + 1e-6;
+
+  /**
+   * Run one CSG pass; for a difference that comes back open from closed
+   * operands, retry once with the cutter grown slightly.
+   *
+   * The kernel runs with exact predicates and zero tolerance, so a cutter
+   * face lying within rounding noise of a host face (an opening drawn
+   * through a hole the host already models) is resolved as a sliver crossing
+   * that the mesher cannot close, and the result has boundary edges. Growing
+   * the cutter moves those faces clear of the host's, so the crossing is
+   * either a clean cut or none. The retry is kept only if it is closed;
+   * otherwise the first result stands. Cost: one closure count per
+   * difference (a weld and an edge hash over the result, cheaper than the
+   * kernel's own BVH build), and the operand counts and second pass only
+   * when the result is open.
+   */
+  void runCsg(
+      CSG::Operation operation,
+      Geometry& first,
+      Geometry& second,
+      Geometry& output ) {
+
+    csg.run( operation, first, second, output, 0 );
+
+    if ( operation != CSG::Operation::SUBTRACTION || second.halfSpace ||
+         output.IsEmpty() ||
+         measureMeshClosure( output.vertices, output.triangles ).closed() ) {
+
+      return;
+    }
+
+    if ( !measureMeshClosure( first.vertices, first.triangles ).closed() ||
+         !measureMeshClosure( second.vertices, second.triangles ).closed() ) {
+
+      return;
+    }
+
+    Geometry grown = second;
+
+    grown.bvh.reset();
+
+    glm::dvec3 low( std::numeric_limits< double >::max() );
+    glm::dvec3 high( -std::numeric_limits< double >::max() );
+
+    for ( const glm::dvec3& vertex : grown.vertices ) {
+
+      low  = glm::min( low, vertex );
+      high = glm::max( high, vertex );
+    }
+
+    const glm::dvec3 centre = ( low + high ) * 0.5;
+
+    for ( glm::dvec3& vertex : grown.vertices ) {
+
+      vertex = centre + ( vertex - centre ) * CUTTER_RETRY_SCALE;
+    }
+
+    Geometry retry;
+
+    csg.run( operation, first, grown, retry, 0 );
+
+    if ( !retry.IsEmpty() &&
+         measureMeshClosure( retry.vertices, retry.triangles ).closed() ) {
+
+      output = std::move( retry );
+    }
+  }
+
 }
 
 Geometry ConwayGeometryProcessor::BoolSubtract(
@@ -301,7 +375,7 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
     {
       AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-      csg.run( operation, firstGeoms[ 0 ], secondGeoms[ 0 ], resultMesh, 0 );
+      runCsg( operation, firstGeoms[ 0 ], secondGeoms[ 0 ], resultMesh );
     }
 
     return resultMesh;
@@ -477,7 +551,7 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
         {
           AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-          csg.run( operation, result, secondGeom, newResult, 0 );
+          runCsg( operation, result, secondGeom, newResult );
         }
 
         result = std::move( newResult );
