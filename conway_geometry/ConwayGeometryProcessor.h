@@ -58,6 +58,7 @@
 // #include "representation/IfcGeometry.h"
 #include "csg/csg.h"
 #include "operations/mesh_closure.h"
+#include "operations/prism_openings.h"
 #include "representation/Geometry.h"
 #include "structures/parse_buffer.h"
 

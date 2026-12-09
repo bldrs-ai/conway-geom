@@ -11,6 +11,7 @@
 #include "utilities/buffer_parse.h"
 #include "structures/parse_buffer.h"
 #include "conway_geometry/ConwayGeometryProcessor.h"
+#include "conway_geometry/operations/manifold_boolean.h"
 #include "conway_geometry/structures/alloc_telemetry.h"
 #include "conway_geometry/structures/tile_pool_api.h"
 #include "logging/Logger.h"
@@ -439,6 +440,34 @@ void SetBooleanDiagnosticsBinding(bool enabled) {
 
 conway::geometry::BooleanDiagnostics GetBooleanDiagnosticsBinding() {
   return conway::geometry::getBooleanDiagnostics();
+}
+
+// Kill switch for cutting openings through prism hosts in 2D
+// (conway_geometry/operations/prism_openings.h); on by default.
+void SetPrismOpeningFastPathBinding(bool enabled) {
+  conway::geometry::prism_openings::setEnabled(enabled);
+}
+
+// [hosts cut, openings cut] by the prism-openings path, then reset.
+std::vector<uint32_t> TakePrismOpeningCountsBinding() {
+  const auto counts = conway::geometry::prism_openings::takeCounts();
+  return { counts.first, counts.second };
+}
+
+// The Manifold boolean experiment (operations/manifold_boolean.h); off by
+// default.
+void SetManifoldBooleansBinding(bool enabled) {
+  conway::geometry::manifold_boolean::setEnabled(enabled);
+}
+
+// [calls Manifold answered, calls it refused], then reset.
+std::vector<uint32_t> TakeManifoldBooleanCountsBinding() {
+  std::vector<uint32_t> counts = {
+    conway::geometry::manifold_boolean::usedCount(),
+    conway::geometry::manifold_boolean::refusedCount(),
+  };
+  conway::geometry::manifold_boolean::resetCounts();
+  return counts;
 }
 
 void ResetBooleanDiagnosticsBinding() {
@@ -2248,6 +2277,10 @@ EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("setBooleanDiagnostics", &SetBooleanDiagnosticsBinding);
   emscripten::function("getBooleanDiagnostics", &GetBooleanDiagnosticsBinding);
   emscripten::function("resetBooleanDiagnostics", &ResetBooleanDiagnosticsBinding);
+  emscripten::function("setPrismOpeningFastPath", &SetPrismOpeningFastPathBinding);
+  emscripten::function("takePrismOpeningCounts", &TakePrismOpeningCountsBinding);
+  emscripten::function("setManifoldBooleans", &SetManifoldBooleansBinding);
+  emscripten::function("takeManifoldBooleanCounts", &TakeManifoldBooleanCountsBinding);
   emscripten::function("getRectangleProfileCurve", &GetRectangleProfileCurve);
   emscripten::function("getIdentityTransform", &getIdentityTransform);
   emscripten::function("multiplyNativeMatrices", &multiplyNativeMatrices);

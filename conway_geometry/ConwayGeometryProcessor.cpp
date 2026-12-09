@@ -1,4 +1,5 @@
 #include "ConwayGeometryProcessor.h"
+#include "operations/manifold_boolean.h"
 
 #include <utility>
 #include <cmath>
@@ -255,6 +256,24 @@ namespace {
       Geometry& second,
       Geometry& output ) {
 
+    // The Manifold experiment (operations/manifold_boolean.h), off by
+    // default: it answers when it accepts both operands, and hands back to
+    // the conway kernel when it does not.
+    if ( manifold_boolean::enabled() && !second.halfSpace ) {
+
+      const manifold::Manifold::OpType manifoldOperation =
+        operation == CSG::Operation::UNION ? manifold::Manifold::OpType::ADD :
+        operation == CSG::Operation::INTERSECTION ? manifold::Manifold::OpType::INTERSECT :
+        manifold::Manifold::OpType::SUBTRACT;
+
+      if ( std::optional< Geometry > result =
+             manifold_boolean::run( manifoldOperation, first, second ) ) {
+
+        output = std::move( *result );
+        return;
+      }
+    }
+
     csg.run( operation, first, second, output, 0 );
 
     if ( operation != CSG::Operation::SUBTRACTION || second.halfSpace ||
@@ -356,6 +375,86 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
   AllocTelemetryScope telemetryScope( AllocSite::CsgBoolean );
 
   //printf( "%s\n", isSubtractOperand ? "sop" : "nop" );
+
+  // Openings through a prism host along its own axis are cut in 2D, all at
+  // once (operations/prism_openings.h); whatever does not qualify goes on to
+  // the kernel below, against that result. Each pass takes at least one
+  // opening, so the recursion ends.
+  if ( operation == CSG::Operation::SUBTRACTION && firstGeoms.size() == 1 &&
+       !firstGeoms[ 0 ].IsEmpty() && prism_openings::enabled() ) {
+
+    prism_openings::Mesh host;
+    std::vector< prism_openings::Mesh > cutters;
+    std::vector< size_t > cutterSource;
+
+    host.vertices = firstGeoms[ 0 ].vertices;
+
+    for ( const Triangle& triangle : firstGeoms[ 0 ].triangles ) {
+      host.triangles.emplace_back(
+        triangle.vertices[ 0 ], triangle.vertices[ 1 ], triangle.vertices[ 2 ] );
+    }
+
+    for ( size_t index = 0; index < secondGeoms.size(); ++index ) {
+
+      const Geometry& second = secondGeoms[ index ];
+
+      if ( second.halfSpace || second.IsEmpty() ) {
+        continue;
+      }
+
+      prism_openings::Mesh& cutter = cutters.emplace_back();
+
+      cutter.vertices = second.vertices;
+
+      for ( const Triangle& triangle : second.triangles ) {
+        cutter.triangles.emplace_back(
+          triangle.vertices[ 0 ], triangle.vertices[ 1 ], triangle.vertices[ 2 ] );
+      }
+
+      cutterSource.push_back( index );
+    }
+
+    prism_openings::Mesh cut;
+    std::vector< bool > taken;
+
+    if ( !cutters.empty() &&
+         prism_openings::cutThroughOpenings( host, cutters, cut, taken ) ) {
+
+      std::vector< Geometry > cutHost( 1 );
+
+      for ( const glm::dvec3& vertex : cut.vertices ) {
+        cutHost[ 0 ].MakeVertex( vertex );
+      }
+
+      for ( const glm::uvec3& triangle : cut.triangles ) {
+        cutHost[ 0 ].MakeTriangle( triangle.x, triangle.y, triangle.z );
+      }
+
+      std::vector< bool > keep( secondGeoms.size(), true );
+
+      for ( size_t i = 0; i < taken.size(); ++i ) {
+
+        if ( taken[ i ] ) {
+          keep[ cutterSource[ i ] ] = false;
+        }
+      }
+
+      std::vector< Geometry > remaining;
+
+      for ( size_t index = 0; index < secondGeoms.size(); ++index ) {
+
+        if ( keep[ index ] ) {
+          remaining.push_back( secondGeoms[ index ] );
+        }
+      }
+
+      if ( remaining.empty() ) {
+        return std::move( cutHost[ 0 ] );
+      }
+
+      return ComposeBoolean( cutHost, remaining, isSubtractOperand, operation );
+    }
+  }
 
   if ( firstGeoms.size() == 1 && secondGeoms.size() == 1 && !secondGeoms[ 0 ].halfSpace ) {
     
