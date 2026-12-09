@@ -1111,6 +1111,378 @@ inline Geometry SectionedSurface(
   return geom;
 }
 
+/**
+ * Revolve a planar profile about an axis (IfcRevolvedAreaSolid, and STEP's
+ * revolved_area_solid / revolved_face_solid).
+ *
+ * The profile lies in its own XY plane (z = 0), as Extrude takes it. Each
+ * loop - the outer curve and every hole - is rotated about the line through
+ * `axisPosition` along `axisDirection` in `steps` equal increments of
+ * `angle`. Consecutive copies of each loop edge are joined by quads; a
+ * partial revolution is closed by the profile itself at both ends, triangulated
+ * with earcut like Extrude's caps. A full turn reuses the first ring as the
+ * last, so the mesh closes without a seam of duplicate vertices.
+ *
+ * This replaced a sweep along an arc directrix (inherited from web-ifc's
+ * GetRevolution), which degenerated whenever the axis passed through the
+ * directrix's own position: BuildArc then fell back to a radius of EPS_BIG2
+ * and the sweep returned no triangles. Every revolve whose axis lies in the
+ * profile plane hit that, which is the usual case (roadmap ifc-121; web-ifc
+ * fixture revolved-solids).
+ *
+ * Orientation is fixed after the fact by the mesh's signed volume, so the
+ * result is outward whichever way the loops wind and whichever sign `angle`
+ * has.
+ *
+ * @param profile The profile; a composite profile's parts are revolved by the caller.
+ * @param axisPosition A point on the axis, in the profile's frame.
+ * @param axisDirection The axis direction; need not be unit length.
+ * @param angle The revolution angle in radians; its sign sets the direction.
+ * @param circleSegments Segments for a full turn; a partial turn gets its share.
+ * @return {Geometry} The closed solid, or empty if the profile has no area.
+ */
+/**
+ * A profile placed at a sequence of frames and joined ring to ring: the core
+ * of every area sweep that moves a whole profile (IfcRevolvedAreaSolid,
+ * IfcFixedReferenceSweptAreaSolid, IfcSurfaceCurveSweptAreaSolid, and STEP's
+ * revolved / swept area solids).
+ *
+ * Profile point (u, v) lands at origins[k] + u * xAxes[k] + v * yAxes[k] in
+ * ring k. Holes are swept as their own walls and cut from both caps.
+ *
+ * @param profile The 2D profile, outer curve plus holes.
+ * @param origins, xAxes, yAxes One frame per ring.
+ * @param closedPath The last ring joins back to the first and no caps are
+ * made (a full revolution, a closed directrix).
+ * @param volumeOrigin A point to measure the signed volume about; the result
+ * is flipped to be outward-facing when it comes out negative.
+ */
+inline Geometry SweepProfileFrames(
+  const IfcProfile& profile,
+  const std::vector< glm::dvec3 >& origins,
+  const std::vector< glm::dvec3 >& xAxes,
+  const std::vector< glm::dvec3 >& yAxes,
+  bool closedPath,
+  const glm::dvec3& volumeOrigin ) {
+
+  conway::AllocTelemetryScope telemetryScope(
+    conway::AllocSite::SweepSolid );
+
+  Geometry geom;
+
+  const size_t frameCount = origins.size();
+
+  if ( frameCount < 2 || xAxes.size() != frameCount || yAxes.size() != frameCount ) {
+    return geom;
+  }
+
+  // Loops as 2D point lists without a repeated closing point.
+  std::vector< std::vector< glm::dvec2 > > loops;
+
+  auto addLoop = [&]( const IfcCurve& curve ) {
+
+    std::vector< glm::dvec2 > loop;
+
+    for ( const glm::dvec3& point : curve.points ) {
+
+      const glm::dvec2 point2D( point.x, point.y );
+
+      if ( loop.empty() || glm::distance( loop.back(), point2D ) > 1e-12 ) {
+        loop.push_back( point2D );
+      }
+    }
+
+    while ( loop.size() > 1 && glm::distance( loop.front(), loop.back() ) <= 1e-12 ) {
+      loop.pop_back();
+    }
+
+    if ( loop.size() >= 3 ) {
+      loops.push_back( std::move( loop ) );
+    }
+  };
+
+  addLoop( profile.curve );
+
+  if ( loops.empty() ) {
+    return geom;
+  }
+
+  for ( const IfcCurve& hole : profile.holes ) {
+    addLoop( hole );
+  }
+
+  size_t pointsPerRing = 0;
+  std::vector< uint32_t > loopStart;
+
+  for ( const auto& loop : loops ) {
+    loopStart.push_back( static_cast< uint32_t >( pointsPerRing ) );
+    pointsPerRing += loop.size();
+  }
+
+  std::vector< glm::dvec3 > positions;
+  positions.reserve( pointsPerRing * frameCount );
+
+  for ( size_t k = 0; k < frameCount; ++k ) {
+    for ( const auto& loop : loops ) {
+      for ( const glm::dvec2& point : loop ) {
+        positions.push_back( origins[ k ] + xAxes[ k ] * point.x + yAxes[ k ] * point.y );
+      }
+    }
+  }
+
+  const uint32_t rings = static_cast< uint32_t >( frameCount );
+  const uint32_t steps = closedPath ? rings : rings - 1;
+
+  auto vertexIndex = [&]( size_t l, size_t i, uint32_t k ) {
+    return static_cast< uint32_t >(
+      ( k % rings ) * pointsPerRing + loopStart[ l ] + ( i % loops[ l ].size() ) );
+  };
+
+  std::vector< glm::uvec3 > triangles;
+
+  for ( uint32_t k = 0; k < steps; ++k ) {
+    for ( size_t l = 0; l < loops.size(); ++l ) {
+      for ( size_t i = 0; i < loops[ l ].size(); ++i ) {
+
+        const uint32_t a = vertexIndex( l, i, k );
+        const uint32_t b = vertexIndex( l, i + 1, k );
+        const uint32_t c = vertexIndex( l, i + 1, k + 1 );
+        const uint32_t d = vertexIndex( l, i, k + 1 );
+
+        triangles.emplace_back( a, b, c );
+        triangles.emplace_back( a, c, d );
+      }
+    }
+  }
+
+  if ( !closedPath ) {
+
+    using Point = std::array< double, 2 >;
+    std::vector< std::vector< Point > > polygon;
+
+    for ( const auto& loop : loops ) {
+
+      std::vector< Point > ring;
+
+      for ( const glm::dvec2& point : loop ) {
+        ring.push_back( { point.x, point.y } );
+      }
+
+      polygon.push_back( std::move( ring ) );
+    }
+
+    // earcut indexes the loops' points in order, which is how a ring's
+    // vertices are laid out above.
+    const std::vector< uint32_t > cap = mapbox::earcut< uint32_t >( polygon );
+    const uint32_t end = ( rings - 1 ) * static_cast< uint32_t >( pointsPerRing );
+
+    for ( size_t t = 0; t + 2 < cap.size(); t += 3 ) {
+      triangles.emplace_back( cap[ t ], cap[ t + 2 ], cap[ t + 1 ] );
+      triangles.emplace_back( end + cap[ t ], end + cap[ t + 1 ], end + cap[ t + 2 ] );
+    }
+  }
+
+  // The signed volume decides the orientation: the frames' handedness, the
+  // profile's winding and the sweep direction each flip it.
+  double volume = 0;
+
+  for ( const glm::uvec3& triangle : triangles ) {
+
+    const glm::dvec3 p0 = positions[ triangle.x ] - volumeOrigin;
+    const glm::dvec3 p1 = positions[ triangle.y ] - volumeOrigin;
+    const glm::dvec3 p2 = positions[ triangle.z ] - volumeOrigin;
+
+    volume += glm::dot( p0, glm::cross( p1, p2 ) );
+  }
+
+  const bool flip = volume < 0;
+
+  for ( const glm::dvec3& position : positions ) {
+    geom.MakeVertex( position );
+  }
+
+  for ( const glm::uvec3& triangle : triangles ) {
+
+    if ( flip ) {
+      geom.MakeTriangle( triangle.x, triangle.z, triangle.y );
+    } else {
+      geom.MakeTriangle( triangle.x, triangle.y, triangle.z );
+    }
+  }
+
+  return geom;
+}
+
+/**
+ * IfcRevolvedAreaSolid (and STEP's revolved_area_solid): the profile, in the
+ * XY plane, turned about an axis by an angle in radians.
+ */
+inline Geometry Revolve(
+  const IfcProfile& profile,
+  const glm::dvec3& axisPosition,
+  const glm::dvec3& axisDirection,
+  double angle,
+  uint32_t circleSegments ) {
+
+  const double axisLength = glm::length( axisDirection );
+
+  if ( !( axisLength > 0 ) || !std::isfinite( angle ) || angle == 0 ) {
+    return Geometry();
+  }
+
+  const glm::dvec3 axis = axisDirection / axisLength;
+  constexpr double TWO_PI = 2.0 * M_PI;
+  const bool fullTurn = std::abs( angle ) >= TWO_PI - 1e-9;
+  const double sweep = fullTurn ? TWO_PI : angle;
+
+  const uint32_t steps = std::max< uint32_t >(
+    1,
+    static_cast< uint32_t >(
+      std::ceil( std::max< uint32_t >( circleSegments, 3 ) * std::abs( sweep ) / TWO_PI ) ) );
+
+  // Rodrigues' rotation of a point about the axis. A rotation is affine, so
+  // each ring is exactly the frame it maps the profile plane's origin and
+  // unit axes to.
+  auto rotate = [&]( const glm::dvec3& point, double theta ) {
+
+    const glm::dvec3 v = point - axisPosition;
+    const double c = std::cos( theta );
+    const double s = std::sin( theta );
+    const glm::dvec3 rotated =
+      v * c + glm::cross( axis, v ) * s + axis * glm::dot( axis, v ) * ( 1 - c );
+
+    return rotated + axisPosition;
+  };
+
+  const uint32_t rings = fullTurn ? steps : steps + 1;
+
+  std::vector< glm::dvec3 > origins;
+  std::vector< glm::dvec3 > xAxes;
+  std::vector< glm::dvec3 > yAxes;
+
+  for ( uint32_t k = 0; k < rings; ++k ) {
+
+    const double theta = sweep * static_cast< double >( k ) / static_cast< double >( steps );
+    const glm::dvec3 origin = rotate( glm::dvec3( 0 ), theta );
+
+    origins.push_back( origin );
+    xAxes.push_back( rotate( glm::dvec3( 1, 0, 0 ), theta ) - origin );
+    yAxes.push_back( rotate( glm::dvec3( 0, 1, 0 ), theta ) - origin );
+  }
+
+  return SweepProfileFrames( profile, origins, xAxes, yAxes, fullTurn, axisPosition );
+}
+
+/**
+ * An area swept along a directrix with the profile's X axis set by a
+ * reference direction at every point (ISO 10303-42 / IFC):
+ *
+ * - IfcFixedReferenceSweptAreaSolid: axis1 is the FixedReference projected
+ *   onto the plane normal to the directrix (`crossWithTangent` false).
+ * - IfcSurfaceCurveSweptAreaSolid on an IfcSurfaceOfLinearExtrusion: axis1 is
+ *   the surface normal, the extrusion direction crossed with the tangent
+ *   (`crossWithTangent` true). On an IfcPlane it is the fixed plane normal.
+ *
+ * axis3 is the directrix tangent and axis2 = axis3 x axis1. Interior frames
+ * use the averaged tangent of the two edges they join. The section there is
+ * not widened, so at a sharp polyline corner the solid thins by the cosine
+ * of half the turn; on the sampled arcs these solids mostly follow, that is
+ * the tessellation's own chord error.
+ *
+ * @param directrix The directrix, already placed in the solid's frame.
+ * @param reference The fixed reference, or the extrusion direction.
+ * @param crossWithTangent Whether axis1 is reference x tangent rather than
+ * reference projected.
+ */
+inline Geometry SweepWithReference(
+  const IfcProfile& profile,
+  const IfcCurve& directrix,
+  const glm::dvec3& reference,
+  bool crossWithTangent ) {
+
+  std::vector< glm::dvec3 > path;
+
+  for ( const glm::dvec3& point : directrix.points ) {
+    if ( path.empty() || glm::distance( path.back(), point ) > 1e-12 ) {
+      path.push_back( point );
+    }
+  }
+
+  if ( path.size() < 2 || !( glm::length( reference ) > 0 ) ) {
+    return Geometry();
+  }
+
+  const bool closedPath =
+    path.size() > 3 && glm::distance( path.front(), path.back() ) <= 1e-9;
+
+  if ( closedPath ) {
+    path.pop_back();
+  }
+
+  const size_t count = path.size();
+  const glm::dvec3 unitReference = glm::normalize( reference );
+
+  std::vector< glm::dvec3 > origins;
+  std::vector< glm::dvec3 > xAxes;
+  std::vector< glm::dvec3 > yAxes;
+
+  glm::dvec3 lastAxis1 = glm::dvec3( 0 );
+
+  for ( size_t i = 0; i < count; ++i ) {
+
+    const bool hasPrevious = i > 0 || closedPath;
+    const bool hasNext = i + 1 < count || closedPath;
+
+    glm::dvec3 tangent( 0 );
+
+    if ( hasPrevious ) {
+      const glm::dvec3 incoming = path[ i ] - path[ ( i + count - 1 ) % count ];
+      tangent += glm::normalize( incoming );
+    }
+
+    if ( hasNext ) {
+      const glm::dvec3 outgoing = path[ ( i + 1 ) % count ] - path[ i ];
+      tangent += glm::normalize( outgoing );
+    }
+
+    if ( !( glm::length( tangent ) > 0 ) ) {
+      return Geometry();
+    }
+
+    tangent = glm::normalize( tangent );
+
+    glm::dvec3 axis1 = crossWithTangent ?
+      glm::cross( unitReference, tangent ) :
+      unitReference - tangent * glm::dot( unitReference, tangent );
+
+    // Where the reference runs along the tangent there is no axis1 to read:
+    // carry the last good one over rather than collapse the profile.
+    if ( glm::length( axis1 ) < 1e-9 ) {
+      if ( glm::length( lastAxis1 ) == 0 ) {
+        return Geometry();
+      }
+      axis1 = lastAxis1 - tangent * glm::dot( lastAxis1, tangent );
+    }
+
+    axis1 = glm::normalize( axis1 );
+    lastAxis1 = axis1;
+
+    origins.push_back( path[ i ] );
+    xAxes.push_back( axis1 );
+    yAxes.push_back( glm::cross( tangent, axis1 ) );
+  }
+
+  glm::dvec3 centre( 0 );
+
+  for ( const glm::dvec3& point : path ) {
+    centre += point;
+  }
+
+  centre /= static_cast< double >( count );
+
+  return SweepProfileFrames( profile, origins, xAxes, yAxes, closedPath, centre );
+}
+
 inline Geometry Extrude(
   IfcProfile profile,
   const glm::dvec3& dir,

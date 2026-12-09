@@ -183,6 +183,16 @@ conway::geometry::Geometry GetSweptDiskSolid(
     return geom;
   }
 
+conway::geometry::Geometry GetSweptAreaWithReference(
+  conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference& parameters) {
+    if (processor) {
+      return processor->getSweptAreaWithReference(parameters);
+    }
+
+    conway::geometry::Geometry geom;
+    return geom;
+  }
+
 conway::geometry::Geometry GetPolygonalFaceSetGeometry(
     conway::geometry::ConwayGeometryProcessor::
         ParamsGetPolygonalFaceSetGeometry& parameters) {
@@ -2049,6 +2059,13 @@ EMSCRIPTEN_BINDINGS(my_module) {
     .field("circleSegments", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptDiskSolid::circleSegments)
     .field("scalingFactor", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptDiskSolid::scalingFactor);
 
+  emscripten::value_object<conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference>(
+    "ParamsGetSweptAreaWithReference")
+    .field("profile", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::profile)
+    .field("directrix", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::directrix)
+    .field("reference", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::reference)
+    .field("crossWithTangent", &conway::geometry::ConwayGeometryProcessor::ParamsGetSweptAreaWithReference::crossWithTangent);
+
   emscripten::value_object<conway::geometry::IfcTrimmingSelect>(
       "TrimmingSelect")
       .field("hasParam", &conway::geometry::IfcTrimmingSelect::hasParam)
@@ -2256,6 +2273,8 @@ EMSCRIPTEN_BINDINGS(my_module) {
   &resizeVectorVectorDouble, emscripten::allow_raw_pointers());
   emscripten::function("getSweptDiskSolid",
   &GetSweptDiskSolid, emscripten::allow_raw_pointers());
+  emscripten::function("getSweptAreaWithReference",
+  &GetSweptAreaWithReference, emscripten::allow_raw_pointers());
 
   // Geometry tile pool (demand-driven residency — see tile_pool_api.h).
   emscripten::function("initGeometryTilePool", &InitGeometryTilePool);

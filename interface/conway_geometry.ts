@@ -49,6 +49,7 @@ import { ParamsGetAxis2Placement2D } from './parameters/params_get_axis_2_placem
 import { ParamsAxis2Placement3D } from './parameters/params_axis_2_placement_3D'
 import { ParamsLocalPlacement } from './parameters/params_local_placement'
 import { ParamsGetSweptDiskSolid } from './parameters/params_get_swept_disk_solid'
+import { ParamsGetSweptAreaWithReference } from './parameters/params_get_swept_area_with_reference'
 import { ParseBuffer } from './parse_buffer'
 import { ParamsGetBlock } from './parameters/params_get_block'
 
@@ -896,6 +897,14 @@ export class ConwayGeometry {
    */
   getSweptDiskSolid(parameters: ParamsGetSweptDiskSolid): GeometryObject {
     const result = this.wasmModule.getSweptDiskSolid(parameters);
+    return result;
+  }
+  /**
+   * @param parameters The profile, directrix and reference direction.
+   * @return {GeometryObject} The swept solid, in the directrix's frame.
+   */
+  getSweptAreaWithReference(parameters: ParamsGetSweptAreaWithReference): GeometryObject {
+    const result = this.wasmModule.getSweptAreaWithReference(parameters);
     return result;
   }
 

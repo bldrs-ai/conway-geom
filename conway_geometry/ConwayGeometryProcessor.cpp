@@ -1240,22 +1240,31 @@ IfcCurve ConwayGeometryProcessor::getPolyCurve(
 
 IfcProfile ConwayGeometryProcessor::transformProfile(
     ParamsTransformProfile *parameters) {
-  if (!parameters->profile.isComposite) {
-    for (uint32_t i = 0; i < parameters->profile.curve.points.size(); i++) {
-      parameters->profile.curve.points[i] =
-          parameters->transformation *
-          glm::dvec3(parameters->profile.curve.points[i].x,
-                     parameters->profile.curve.points[i].y, 1);
+  // An IfcDerivedProfileDef's operator applies to the whole parent profile,
+  // its holes included. Transforming only the outer curve left the holes
+  // where they were, so a scaled profile with voids put its outer boundary
+  // on top of a hole and failed to triangulate (web-ifc fixture
+  // derived-profile/ifc4-derived-hole, roadmap ifc-121).
+  const glm::dmat3 &transformation = parameters->transformation;
+
+  auto transformCurve = [&transformation](IfcCurve &curve) {
+    for (auto &point : curve.points) {
+      point = transformation * glm::dvec3(point.x, point.y, 1);
     }
+  };
+
+  auto transformOne = [&transformCurve](IfcProfile &profile) {
+    transformCurve(profile.curve);
+    for (auto &hole : profile.holes) {
+      transformCurve(hole);
+    }
+  };
+
+  if (!parameters->profile.isComposite) {
+    transformOne(parameters->profile);
   } else {
-    for (uint32_t j = 0; j < parameters->profile.profiles.size(); j++) {
-      for (uint32_t i = 0;
-           i < parameters->profile.profiles[j].curve.points.size(); i++) {
-        parameters->profile.profiles[j].curve.points[i] =
-            parameters->transformation *
-            glm::dvec3(parameters->profile.profiles[j].curve.points[i].x,
-                       parameters->profile.profiles[j].curve.points[i].y, 1);
-      }
+    for (auto &part : parameters->profile.profiles) {
+      transformOne(part);
     }
   }
 
@@ -2567,6 +2576,26 @@ conway::geometry::Geometry ConwayGeometryProcessor::getSweptDiskSolid(
     return geom;
 }
 
+conway::geometry::Geometry ConwayGeometryProcessor::getSweptAreaWithReference(
+  const ParamsGetSweptAreaWithReference &parameters) {
+
+  if ( !parameters.profile.isComposite ) {
+    return SweepWithReference(
+      parameters.profile, parameters.directrix, parameters.reference,
+      parameters.crossWithTangent );
+  }
+
+  Geometry geom;
+
+  for ( const IfcProfile &part : parameters.profile.profiles ) {
+    geom.AppendGeometry( SweepWithReference(
+      part, parameters.directrix, parameters.reference,
+      parameters.crossWithTangent ) );
+  }
+
+  return geom;
+}
+
 conway::geometry::IfcCurve ConwayGeometryProcessor::getIndexedPolyCurve(
     const ParamsGetIfcIndexedPolyCurve &parameters) {
   IfcCurve curve;
@@ -3061,12 +3090,28 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
   int endOffset     = 0;
   bool isTrimmed360 = false;
 
+  // The 3D sampler below places angle a at (cos a, -sin a): it runs the
+  // circle clockwise, and the Cartesian-trim branch is built around that
+  // (its angles are measured to match). A parameter trim is an angle on the
+  // circle's own counter-clockwise parameterisation (ISO 10303-42), so in
+  // 3D it has to be mirrored onto the sampler's angle and walked the other
+  // way. Without this a 3D arc trimmed 270..360 about (1000, 200) came out
+  // from (1000, 400) instead of (1000, 0): mirrored across the placement's
+  // X axis (web-ifc fixture composite-curve-params, roadmap ifc-121).
+  bool sense = parameters.paramsGetIfcTrimmedCurve.senseAgreement;
+
   if (parameters.paramsGetIfcTrimmedCurve.trimExists)
   {
     if (parameters.paramsGetIfcTrimmedCurve.masterRepresentation ==
       IfcTrimmingPreference::PARAMETER) {
       startDegrees = parameters.paramsGetIfcTrimmedCurve.trim1Double;
       endDegrees = parameters.paramsGetIfcTrimmedCurve.trim2Double;
+
+      if (parameters.dimensions != 2) {
+        startDegrees = -startDegrees;
+        endDegrees = -endDegrees;
+        sense = !sense;
+      }
 
     }
     else
@@ -3203,7 +3248,7 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
 
   double lengthDegrees = 0;      
 
-  if (parameters.paramsGetIfcTrimmedCurve.senseAgreement)
+  if (sense)
   {
     if (startDegrees > endDegrees)
     {
@@ -3556,29 +3601,26 @@ conway::geometry::Geometry ConwayGeometryProcessor::getRevolvedAreaSolid(
 
   double angle = parameters.angle;
 
-  bool closed = false;
-
   glm::dvec3 pos = parameters.axisPosition;
 
-  IfcCurve directrix = BuildArc(parameters.scalingFactor, pos, axis, angle, parameters.circleSegments);
-  if(glm::distance(directrix.points[0], directrix.points[directrix.points.size() - 1]) < 1.0E-04) //EPS_BIG
-  {
-      closed = true;
-  }
-
+  // Revolve (operations/geometry_utils.h) rotates the profile directly. The
+  // sweep along a BuildArc directrix it replaced returned no triangles when
+  // the axis ran through the arc's position (roadmap ifc-121).
   if (!profile.isComposite)
   {
-      geom = Sweep(parameters.scalingFactor, closed, profile, directrix, axis, false);
+      geom = Revolve(profile, pos, axis, angle, parameters.circleSegments);
   }
   else
   {
       for (uint32_t i = 0; i < profile.profiles.size(); i++)
       {
-          conway::geometry::Geometry geom_t = Sweep(parameters.scalingFactor, closed, profile.profiles[i], directrix, axis, false, false);
-          // geom.AddPart(geom_t);
+          conway::geometry::Geometry geom_t =
+            Revolve(profile.profiles[i], pos, axis, angle, parameters.circleSegments);
           geom.AppendGeometry(geom_t);
       }
   }
+
+  (void)placement;
 
   return geom;
 }

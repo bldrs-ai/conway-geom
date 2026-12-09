@@ -651,6 +651,18 @@ class ConwayGeometryProcessor {
   conway::geometry::Geometry getSweptDiskSolid(
       const ParamsGetSweptDiskSolid& parameters);
 
+  // case ifc::IFCFIXEDREFERENCESWEPTAREASOLID,
+  // ifc::IFCSURFACECURVESWEPTAREASOLID: see SweepWithReference.
+  struct ParamsGetSweptAreaWithReference {
+    IfcProfile profile;
+    IfcCurve directrix;
+    glm::dvec3 reference;
+    bool crossWithTangent;
+  };
+
+  conway::geometry::Geometry getSweptAreaWithReference(
+      const ParamsGetSweptAreaWithReference& parameters);
+
   // case ifc::IFCINDEXEDPOLYCURVE
   struct ParamsGetIfcIndexedPolyCurve {
     uint32_t dimensions = 2;
@@ -787,7 +799,14 @@ class ConwayGeometryProcessor {
   bool DUMP_CSG_MESHES = false;
 
  public:
-  static constexpr int CIRCLE_SEGMENTS_LOW = 6;
+  // The floor for a full circle: profiles (getCircleCurve, getCircleHoleCurve)
+  // and untrimmed IfcCircle curves. The radius-based count below it is
+  // ceil(radius * CIRCLE_SEGMENT_TO_RADIUS_RATIO), under 1 for any radius
+  // below 125 file units, so in practice nearly every circle profile was this
+  // floor. At 6 a 4 m pipe was a hexagon 3.6 m across (roadmap ifc-121,
+  // web-ifc fixture circular-seams-and-sphere); 12 matches the TypeScript
+  // side's circleSegments and keeps the chord within 3.4% of the radius.
+  static constexpr int CIRCLE_SEGMENTS_LOW = 12;
   static constexpr int CIRCLE_SEGMENTS_MEDIUM = 24;
   static constexpr int CIRCLE_SEGMENTS_HIGH = 96;
 
