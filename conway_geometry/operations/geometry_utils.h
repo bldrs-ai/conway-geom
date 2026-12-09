@@ -1211,6 +1211,27 @@ inline Geometry SweepProfileFrames(
     addLoop( hole );
   }
 
+  // The walls take their facing from the loop's winding, so the outer loop
+  // has to run counter-clockwise and the holes clockwise: one global flip
+  // below can't turn a hole's wall without turning the outer wall with it.
+  // Profiles don't guarantee it (a circle and its hole curve both come out
+  // counter-clockwise).
+  for ( size_t l = 0; l < loops.size(); ++l ) {
+
+    double twiceArea = 0;
+    const auto& loop = loops[ l ];
+
+    for ( size_t i = 0; i < loop.size(); ++i ) {
+      const glm::dvec2& a = loop[ i ];
+      const glm::dvec2& b = loop[ ( i + 1 ) % loop.size() ];
+      twiceArea += a.x * b.y - b.x * a.y;
+    }
+
+    if ( ( l == 0 ) != ( twiceArea > 0 ) ) {
+      std::reverse( loops[ l ].begin(), loops[ l ].end() );
+    }
+  }
+
   size_t pointsPerRing = 0;
   std::vector< uint32_t > loopStart;
 
@@ -1382,15 +1403,17 @@ inline Geometry Revolve(
  * - IfcSurfaceCurveSweptAreaSolid on an IfcSurfaceOfLinearExtrusion: axis1 is
  *   the surface normal, the extrusion direction crossed with the tangent
  *   (`crossWithTangent` true). On an IfcPlane it is the fixed plane normal.
+ * - A zero reference: axis1 is carried along the directrix by parallel
+ *   transport, for a section whose rotation doesn't matter (a swept disk).
  *
- * axis3 is the directrix tangent and axis2 = axis3 x axis1. Interior frames
- * use the averaged tangent of the two edges they join. The section there is
- * not widened, so at a sharp polyline corner the solid thins by the cosine
- * of half the turn; on the sampled arcs these solids mostly follow, that is
- * the tessellation's own chord error.
+ * axis3 is the directrix tangent and axis2 = axis3 x axis1. An interior
+ * frame sits on the bisecting plane of the two edges it joins: the averaged
+ * tangent, with the section stretched across the bend by 1 / cos(half the
+ * turn) so a polyline's corner is a true mitre and the walls keep their
+ * thickness.
  *
  * @param directrix The directrix, already placed in the solid's frame.
- * @param reference The fixed reference, or the extrusion direction.
+ * @param reference The fixed reference, the extrusion direction, or zero.
  * @param crossWithTangent Whether axis1 is reference x tangent rather than
  * reference projected.
  */
@@ -1403,12 +1426,12 @@ inline Geometry SweepWithReference(
   std::vector< glm::dvec3 > path;
 
   for ( const glm::dvec3& point : directrix.points ) {
-    if ( path.empty() || glm::distance( path.back(), point ) > 1e-12 ) {
+    if ( path.empty() || glm::distance( path.back(), point ) > 1e-9 ) {
       path.push_back( point );
     }
   }
 
-  if ( path.size() < 2 || !( glm::length( reference ) > 0 ) ) {
+  if ( path.size() < 2 ) {
     return Geometry();
   }
 
@@ -1420,7 +1443,11 @@ inline Geometry SweepWithReference(
   }
 
   const size_t count = path.size();
-  const glm::dvec3 unitReference = glm::normalize( reference );
+  const bool transport = !( glm::length( reference ) > 0 );
+  const glm::dvec3 unitReference = transport ? glm::dvec3( 0 ) : glm::normalize( reference );
+
+  // Beyond this the corner is a hairpin and a mitre would spike.
+  constexpr double MAX_MITRE_SCALE = 4.0;
 
   std::vector< glm::dvec3 > origins;
   std::vector< glm::dvec3 > xAxes;
@@ -1433,27 +1460,42 @@ inline Geometry SweepWithReference(
     const bool hasPrevious = i > 0 || closedPath;
     const bool hasNext = i + 1 < count || closedPath;
 
-    glm::dvec3 tangent( 0 );
+    glm::dvec3 incoming( 0 );
+    glm::dvec3 outgoing( 0 );
 
     if ( hasPrevious ) {
-      const glm::dvec3 incoming = path[ i ] - path[ ( i + count - 1 ) % count ];
-      tangent += glm::normalize( incoming );
+      incoming = glm::normalize( path[ i ] - path[ ( i + count - 1 ) % count ] );
     }
 
     if ( hasNext ) {
-      const glm::dvec3 outgoing = path[ ( i + 1 ) % count ] - path[ i ];
-      tangent += glm::normalize( outgoing );
+      outgoing = glm::normalize( path[ ( i + 1 ) % count ] - path[ i ] );
     }
 
-    if ( !( glm::length( tangent ) > 0 ) ) {
-      return Geometry();
+    glm::dvec3 tangent = incoming + outgoing;
+
+    if ( !( glm::length( tangent ) > 1e-9 ) ) {
+      // A reversal: the incoming edge alone sets the frame.
+      tangent = hasPrevious ? incoming : outgoing;
     }
 
     tangent = glm::normalize( tangent );
 
-    glm::dvec3 axis1 = crossWithTangent ?
-      glm::cross( unitReference, tangent ) :
-      unitReference - tangent * glm::dot( unitReference, tangent );
+    glm::dvec3 axis1( 0 );
+
+    if ( transport ) {
+      if ( glm::length( lastAxis1 ) == 0 ) {
+        // Any axis normal to the first tangent.
+        const glm::dvec3 seed =
+          std::abs( tangent.z ) < 0.9 ? glm::dvec3( 0, 0, 1 ) : glm::dvec3( 1, 0, 0 );
+        axis1 = glm::cross( seed, tangent );
+      } else {
+        axis1 = lastAxis1 - tangent * glm::dot( lastAxis1, tangent );
+      }
+    } else {
+      axis1 = crossWithTangent ?
+        glm::cross( unitReference, tangent ) :
+        unitReference - tangent * glm::dot( unitReference, tangent );
+    }
 
     // Where the reference runs along the tangent there is no axis1 to read:
     // carry the last good one over rather than collapse the profile.
@@ -1467,9 +1509,32 @@ inline Geometry SweepWithReference(
     axis1 = glm::normalize( axis1 );
     lastAxis1 = axis1;
 
+    glm::dvec3 axis2 = glm::cross( tangent, axis1 );
+
+    if ( hasPrevious && hasNext ) {
+
+      // The bend direction, in the section plane, and how much the bisecting
+      // plane is wider than the section across it.
+      glm::dvec3 bend = outgoing - incoming;
+      bend -= tangent * glm::dot( bend, tangent );
+
+      const double halfTurnCosine = glm::dot( tangent, outgoing );
+
+      if ( glm::length( bend ) > 1e-12 && halfTurnCosine > 1e-12 ) {
+
+        bend = glm::normalize( bend );
+
+        const double stretch =
+          std::min( 1.0 / halfTurnCosine, MAX_MITRE_SCALE ) - 1.0;
+
+        axis1 += bend * ( glm::dot( axis1, bend ) * stretch );
+        axis2 += bend * ( glm::dot( axis2, bend ) * stretch );
+      }
+    }
+
     origins.push_back( path[ i ] );
     xAxes.push_back( axis1 );
-    yAxes.push_back( glm::cross( tangent, axis1 ) );
+    yAxes.push_back( axis2 );
   }
 
   glm::dvec3 centre( 0 );

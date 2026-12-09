@@ -189,10 +189,24 @@ IfcCurve ConwayGeometryProcessor::GetRectangleHollowProfileHole(
   double xdim = parameters.xDim;
   double ydim = parameters.yDim;
 
-  curve = GetRectangleCurve(xdim - parameters.thickness,
-                            ydim - parameters.thickness, parameters.matrix);
+  // The wall is on both sides, so the hole is 2 * WallThickness smaller in
+  // each direction; with one thickness the walls came out half as thick.
+  // Without a placement the caller's matrix is a default-constructed
+  // Glmdmat3, which is not the identity, so use the identity here as
+  // GetRectangleProfileCurve does (roadmap ifc-121, web-ifc fixture
+  // hollow-rectangle).
+  glm::dmat3 placement( 1 );
 
-  curve.Invert();
+  if ( parameters.hasPlacement ) {
+    placement = parameters.matrix;
+  }
+
+  curve = GetRectangleCurve(xdim - 2 * parameters.thickness,
+                            ydim - 2 * parameters.thickness, placement);
+
+  if ( curve.IsCCW() ) {
+    curve.Invert();
+  }
 
   return curve;
 }
@@ -2565,15 +2579,31 @@ Geometry ConwayGeometryProcessor::getPolygonalFaceSetGeometryPacked(
 conway::geometry::Geometry ConwayGeometryProcessor::getSweptDiskSolid(
   const ParamsGetSweptDiskSolid &parameters) {
 
-    IfcCurve directrix = parameters.directrix;
-
+    // The disk is a circle, with a hole when InnerRadius is set, swept with
+    // a parallel-transport frame (SweepWithReference, zero reference). The
+    // SweepCircular path it replaced ignored InnerRadius and left both ends
+    // open (roadmap ifc-121, web-ifc fixtures swept-disk and
+    // composite-curve-params: web-ifc caps and hollows them).
     IfcProfile profile;
 
     profile.curve = GetCircleCurve(parameters.radius, parameters.circleSegments);
 
-    Geometry geom = SweepCircular( parameters.scalingFactor, parameters.closed, profile, parameters.radius, directrix );
+    if ( !profile.curve.IsCCW() ) {
+      profile.curve.Invert();
+    }
 
-    return geom;
+    if ( parameters.innerRadius > 0 && parameters.innerRadius < parameters.radius ) {
+
+      IfcCurve hole = GetCircleCurve(parameters.innerRadius, parameters.circleSegments);
+
+      if ( hole.IsCCW() ) {
+        hole.Invert();
+      }
+
+      profile.holes.push_back( std::move( hole ) );
+    }
+
+    return SweepWithReference( profile, parameters.directrix, glm::dvec3( 0 ), false );
 }
 
 conway::geometry::Geometry ConwayGeometryProcessor::getSweptAreaWithReference(
@@ -3099,6 +3129,7 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
   // from (1000, 400) instead of (1000, 0): mirrored across the placement's
   // X axis (web-ifc fixture composite-curve-params, roadmap ifc-121).
   bool sense = parameters.paramsGetIfcTrimmedCurve.senseAgreement;
+  bool mirrored = false;
 
   if (parameters.paramsGetIfcTrimmedCurve.trimExists)
   {
@@ -3108,9 +3139,15 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
       endDegrees = parameters.paramsGetIfcTrimmedCurve.trim2Double;
 
       if (parameters.dimensions != 2) {
+        // Normalising the negated pair below would fold a full span
+        // (0..360) to an empty one, so say it's a full turn first.
+        if (std::abs(endDegrees - startDegrees) >= 360.0 - 1e-9) {
+          isTrimmed360 = true;
+        }
         startDegrees = -startDegrees;
         endDegrees = -endDegrees;
         sense = !sense;
+        mirrored = true;
       }
 
     }
@@ -3267,7 +3304,9 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getIfcCircle(
   }
 
   if (isTrimmed360) {
-    lengthDegrees = 360.0;
+    // A mirrored full turn runs the sampler's way round, like its partial
+    // turns; the Cartesian full turn keeps the +360 it always had.
+    lengthDegrees = ( mirrored && !sense ) ? -360.0 : 360.0;
   }
   
   if ( parameters.paramsGetIfcTrimmedCurve.trimExists &&
