@@ -1221,9 +1221,14 @@ inline Geometry SweepProfileFrames(
     double twiceArea = 0;
     const auto& loop = loops[ l ];
 
+    // Relative to a point on the loop: a small profile placed far from its
+    // origin otherwise loses the area to cancellation (a unit square at
+    // 1e8 gives exactly 0) and the loop would be reversed wrongly.
+    const glm::dvec2 anchor = loop[ 0 ];
+
     for ( size_t i = 0; i < loop.size(); ++i ) {
-      const glm::dvec2& a = loop[ i ];
-      const glm::dvec2& b = loop[ ( i + 1 ) % loop.size() ];
+      const glm::dvec2 a = loop[ i ] - anchor;
+      const glm::dvec2 b = loop[ ( i + 1 ) % loop.size() ] - anchor;
       twiceArea += a.x * b.y - b.x * a.y;
     }
 

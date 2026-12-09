@@ -158,8 +158,19 @@ namespace conway::geometry::prism_openings {
 
       double area = 0;
 
+      if ( points.empty() ) {
+        return 0;
+      }
+
+      // Relative to a point on the loop, so a host far from the origin
+      // keeps its area (and its winding) instead of losing it to
+      // cancellation.
+      const glm::dvec2 anchor = points[ 0 ];
+
       for ( size_t i = 0, j = points.size() - 1; i < points.size(); j = i++ ) {
-        area += points[ j ].x * points[ i ].y - points[ i ].x * points[ j ].y;
+        const glm::dvec2 a = points[ j ] - anchor;
+        const glm::dvec2 b = points[ i ] - anchor;
+        area += a.x * b.y - b.x * a.y;
       }
 
       return area * 0.5;

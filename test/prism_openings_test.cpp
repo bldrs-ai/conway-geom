@@ -58,14 +58,15 @@ namespace {
     return mesh;
   }
 
-  double volume( const Mesh& mesh ) {
+  double volume( const Mesh& mesh, glm::dvec3 origin = { 0, 0, 0 } ) {
 
     double result = 0;
 
     for ( const glm::uvec3& t : mesh.triangles ) {
-      result += glm::dot(
-        mesh.vertices[ t.x ],
-        glm::cross( mesh.vertices[ t.y ], mesh.vertices[ t.z ] ) ) / 6.0;
+      const glm::dvec3 a = mesh.vertices[ t.x ] - origin;
+      const glm::dvec3 b = mesh.vertices[ t.y ] - origin;
+      const glm::dvec3 c = mesh.vertices[ t.z ] - origin;
+      result += glm::dot( a, glm::cross( b, c ) ) / 6.0;
     }
 
     return result;
@@ -141,6 +142,23 @@ int main() {
 
     check( "a tilted cutter does not apply",
       !cutThroughOpenings( slab, { tilted }, result, taken ) );
+  }
+
+  {
+    // Far from the origin, as a georeferenced wall is. A loop's area taken
+    // in absolute coordinates cancels to nothing out here, which flipped
+    // the 1 x 1 shaft's winding and refused it (Codex on #232).
+    const glm::dvec3 far( 1e8, 1e8, 0 );
+    const Mesh farSlab = box( far, far + glm::dvec3( 10, 10, 1 ) );
+    const Mesh shaft = box( far + glm::dvec3( 4, 4, -1 ), far + glm::dvec3( 5, 5, 2 ) );
+
+    Mesh result;
+    std::vector< bool > taken;
+
+    check( "far from the origin, a shaft still applies",
+      cutThroughOpenings( farSlab, { shaft }, result, taken ) && taken[ 0 ] );
+    check( "it is closed", closed( result ) );
+    check( "its volume", std::abs( volume( result, far ) - 99.0 ) < 1e-6 );
   }
 
   return failures == 0 ? 0 : 1;
