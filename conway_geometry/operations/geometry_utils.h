@@ -1454,6 +1454,40 @@ inline Geometry SweepWithReference(
   std::vector< glm::dvec3 > yAxes;
 
   glm::dvec3 lastAxis1 = glm::dvec3( 0 );
+  glm::dvec3 lastTangent = glm::dvec3( 0 );
+
+  // Carries the previous frame's axis1 onto a new tangent by the rotation
+  // that takes the previous tangent to this one (rotation-minimising
+  // transport). Projecting the old axis onto the new section plane instead
+  // collapses when the old axis lies along the new tangent -- a square path
+  // turning twice in one plane does exactly that at its second corner.
+  auto transportAxis = [&]( const glm::dvec3& tangent ) -> glm::dvec3 {
+    const glm::dvec3 rotationAxis = glm::cross( lastTangent, tangent );
+    const double sine = glm::length( rotationAxis );
+    const double cosine = glm::dot( lastTangent, tangent );
+
+    glm::dvec3 carried = lastAxis1;
+
+    if ( sine > 1e-12 ) {
+      const glm::dvec3 k = rotationAxis / sine;
+      carried =
+        lastAxis1 * cosine +
+        glm::cross( k, lastAxis1 ) * sine +
+        k * ( glm::dot( k, lastAxis1 ) * ( 1.0 - cosine ) );
+    }
+
+    carried -= tangent * glm::dot( carried, tangent );
+
+    if ( glm::length( carried ) < 1e-9 ) {
+      // A reversal (no unique rotation) that left nothing to project: any
+      // axis normal to the tangent keeps the section from collapsing.
+      const glm::dvec3 seed =
+        std::abs( tangent.z ) < 0.9 ? glm::dvec3( 0, 0, 1 ) : glm::dvec3( 1, 0, 0 );
+      carried = glm::cross( seed, tangent );
+    }
+
+    return carried;
+  };
 
   for ( size_t i = 0; i < count; ++i ) {
 
@@ -1489,7 +1523,7 @@ inline Geometry SweepWithReference(
           std::abs( tangent.z ) < 0.9 ? glm::dvec3( 0, 0, 1 ) : glm::dvec3( 1, 0, 0 );
         axis1 = glm::cross( seed, tangent );
       } else {
-        axis1 = lastAxis1 - tangent * glm::dot( lastAxis1, tangent );
+        axis1 = transportAxis( tangent );
       }
     } else {
       axis1 = crossWithTangent ?
@@ -1503,11 +1537,12 @@ inline Geometry SweepWithReference(
       if ( glm::length( lastAxis1 ) == 0 ) {
         return Geometry();
       }
-      axis1 = lastAxis1 - tangent * glm::dot( lastAxis1, tangent );
+      axis1 = transportAxis( tangent );
     }
 
     axis1 = glm::normalize( axis1 );
     lastAxis1 = axis1;
+    lastTangent = tangent;
 
     glm::dvec3 axis2 = glm::cross( tangent, axis1 );
 
