@@ -597,6 +597,18 @@ namespace conway::geometry::prism_openings {
             }
           }
 
+          // Nor around one of the host's own loops: a cutter that encloses
+          // an existing hole (or an island inside one) without touching it
+          // has every vertex in material, but the cut would leave the old
+          // hole's walls standing inside the new one and hand earcut nested
+          // holes. The kernel merges those; this path doesn't.
+          for ( size_t i = 0; clear && i < caps->size(); ++i ) {
+
+            if ( winding( ( *caps )[ i ].points[ 0 ], section ) != 0 ) {
+              clear = false;
+            }
+          }
+
           if ( !clear ) {
             break;
           }

@@ -145,6 +145,23 @@ int main() {
   }
 
   {
+    // A cutter around a hole the host already has, touching nothing: its
+    // vertices are all in material, but it would leave the hole's walls
+    // standing inside the new opening (Codex on #232). Refused, so the
+    // kernel cuts it.
+    Mesh holed;
+    std::vector< bool > taken;
+
+    check( "a host with a hole is cut first",
+      cutThroughOpenings( slab, { box( { 4, 4, -1 }, { 6, 6, 2 } ) }, holed, taken ) );
+
+    Mesh result;
+
+    check( "a cutter enclosing the host's hole does not apply",
+      !cutThroughOpenings( holed, { box( { 3, 3, -1 }, { 7, 7, 2 } ) }, result, taken ) );
+  }
+
+  {
     // Far from the origin, as a georeferenced wall is. A loop's area taken
     // in absolute coordinates cancels to nothing out here, which flipped
     // the 1 x 1 shaft's winding and refused it (Codex on #232).
