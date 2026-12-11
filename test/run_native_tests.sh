@@ -52,7 +52,7 @@ for source in test/*_test.cpp; do
     test/certificate_test.cpp | test/certificate_fuzz_test.cpp | \
     test/vertex_welder_test.cpp | test/reify_capacity_test.cpp | \
     test/release_topology_test.cpp | test/mesh_closure_test.cpp | \
-    test/prism_openings_test.cpp ) ;;
+    test/prism_openings_test.cpp | test/evaluator_fast_path_test.cpp ) ;;
     * ) continue ;;
   esac
 
