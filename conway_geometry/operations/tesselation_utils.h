@@ -299,9 +299,13 @@ namespace conway::geometry {
    * Corners that share a mesh vertex share its position and parameters, so they
    * share its surface normal exactly — this is a cache, not an approximation.
    * Evaluating per corner instead costs about six times as much (the average
-   * vertex valence), which on B-spline faces is the difference between a cheap
-   * change and a 3.4x geometry-time regression: tinynurbs::surfaceNormal builds
-   * a full derivative array and has none of the fast paths point() has.
+   * vertex valence), which on B-spline faces was the difference between a cheap
+   * change and a 3.4x geometry-time regression while the B-spline normal went
+   * through tinynurbs::surfaceNormal, which rebuilds the whole homogeneous
+   * control grid on the heap per call. RationalSurfaceEvaluator::normal() now
+   * computes the same bits from its cached grid (bldrs-ai/conway#866), so
+   * the per-corner cost is smaller than it was - the cache still saves the
+   * valence factor of it.
    *
    * @param mesh The tesselated mesh.
    * @param normalOf Maps a mesh vertex to its outward surface normal.

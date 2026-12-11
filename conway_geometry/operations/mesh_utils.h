@@ -5240,6 +5240,28 @@ struct RationalNurbsInverseMethod {
 
     double damping = 1e-6;
 
+    // THE ACCEPTED TRIAL'S BASIS, KEPT FOR THE NEXT ITERATION'S TANGENTS
+    // (bldrs-ai/conway#866).
+    //
+    // Every iteration asks for the tangents at `bestGuess`, and from the
+    // second iteration on `bestGuess` is the trial the previous iteration
+    // accepted - whose basis functions the line search below has just
+    // computed to evaluate it. tangent() would compute them again from
+    // scratch. So each trial is evaluated with pointKeepingBasis, which
+    // returns point()'s value bit for bit and leaves the basis and its first
+    // derivatives behind, and the next iteration's tangents come from that.
+    // Two slots, swapped on accept, so a rejected trial never overwrites the
+    // basis of the point the descent is actually standing on.
+    //
+    // A cache, not an approximation: see pointKeepingBasis and
+    // tangentFromBasis for why both are bitwise the functions they replace.
+    // Measured on Arty_Z7.stp, where these solves are ~8s of the geometry
+    // time (25.8M iterations, ~1% of trials rejected), it removes one
+    // basis-and-contraction evaluation per iteration.
+    RationalSurfaceEvaluator::BasisAt basisSlots[ 2 ];
+    int  acceptedSlot  = -1;   // slot holding bestGuess's basis, or -1
+    int  trialSlot     = 0;
+
     // glm::dvec2 alphaUV    = max_extent - min_extent;
     // double     startAlpha = 1.0 / std::max( alphaUV.x, alphaUV.y );
 
@@ -5253,7 +5275,10 @@ struct RationalNurbsInverseMethod {
         break;
       }
 
-      auto [dU, dV] = evaluator.tangent( bestGuess.x, bestGuess.y );
+      auto [dU, dV] =
+        acceptedSlot >= 0 ?
+          evaluator.tangentFromBasis( basisSlots[ acceptedSlot ] ) :
+          evaluator.tangent( bestGuess.x, bestGuess.y );
 
       glm::dmat2x3 jacobianT( dU, dV ); // Jacobian
       glm::dmat3x2 jacobian = glm::transpose( jacobianT );   // Transposed Jacobian
@@ -5300,8 +5325,11 @@ struct RationalNurbsInverseMethod {
         const glm::dvec2 displacement =
           trialDisplacement( bestGuess, newGuessUV, requested );
 
-        glm::dvec3 newPoint =
-          evaluator.point( newGuessUV.x, newGuessUV.y );
+        glm::dvec3 newPoint;
+
+        const bool keptBasis =
+          evaluator.pointKeepingBasis(
+            newGuessUV.x, newGuessUV.y, newPoint, basisSlots[ trialSlot ] );
 
         glm::dvec3 newDeltaP = newPoint - point;
 
@@ -5326,6 +5354,13 @@ struct RationalNurbsInverseMethod {
           bestPoint = newPoint;
           bestGuess = newGuessUV;
           damping  *= 0.1;
+
+          if ( keptBasis ) {
+            acceptedSlot = trialSlot;
+            trialSlot    = 1 - trialSlot;
+          } else {
+            acceptedSlot = -1;
+          }
           
           minDistance2 = std::min( newDistance2, newDistance2 );
           success = true;

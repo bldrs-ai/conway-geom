@@ -148,12 +148,39 @@ struct RationalSurfaceEvaluator {
   /**
    * Outward surface normal at (u, v), from the first partial derivatives.
    *
-   * No fast path: this is called once per triangle corner at emission time,
-   * not inside the refinement loop, so it goes straight to tinynurbs rather
-   * than duplicating the stack-allocated basis evaluation. Returns a zero
-   * vector at a degenerate point — a collapsed pole, where the two partials
-   * are parallel and the cross product vanishes — which the caller reads as
-   * "no analytic normal here" (bldrs-ai/conway#667).
+   * Returns a zero vector at a degenerate point - a collapsed pole, where
+   * the two partials are parallel and the cross product vanishes - which the
+   * caller reads as "no analytic normal here" (bldrs-ai/conway#667).
+   *
+   * BIT-IDENTICAL TO tinynurbs::surfaceNormal( rational ), WITHOUT ITS COST
+   * (bldrs-ai/conway#866). This is called once per MESH VERTEX of every
+   * b-spline face (evaluateVertexNormals), and tinynurbs' rational
+   * surfaceDerivatives re-converts the WHOLE control grid to homogeneous
+   * form, on the heap, on every call - the same cost this evaluator exists
+   * to avoid for point() and tangent(). Measured on Arty_Z7.stp it was
+   * ~1s of geometry time, and the per-vertex cache in evaluateVertexNormals
+   * had already taken it down from per-corner.
+   *
+   * So on the fast path this computes the same numbers from the cached
+   * homogeneous grid, step for step:
+   *
+   *   - the parameters are clamped below the last knot exactly as before,
+   *     and the span is found with tinynurbs' OWN rule (`tinynurbsSpan`),
+   *     not this evaluator's findSpan. The two differ only for a knot
+   *     interval narrower than DBL_EPSILON at a domain end, but "only" is
+   *     not "never", and the shading normal lands in the GLB and the
+   *     regression digest;
+   *   - the basis derivatives are derBasis, which mirrors
+   *     tinynurbs::bsplineDerBasis for one derivative;
+   *   - the homogeneous contraction and the rational correction are the
+   *     ones tangent() uses, which mirror tinynurbs::surfaceDerivatives
+   *     (multiplying by the reciprocal weight, as it does);
+   *   - the cross product is taken in tinynurbs' order, S_v x S_u, and
+   *     normalized under the same util::close test.
+   *
+   * normal_fast_path_test.cpp red-proves the equality bitwise against
+   * tinynurbs over random rational and polynomial surfaces, including
+   * parameters on knots and at both ends of the domain.
    *
    * @param u Surface parameter u.
    * @param v Surface parameter v.
@@ -161,10 +188,44 @@ struct RationalSurfaceEvaluator {
    */
   glm::dvec3 normal( double u, double v ) const {
 
-    glm::dvec3 result = tinynurbs::surfaceNormal(
-      surface_,
-      clampBelowLastKnot( surface_.degree_u, surface_.knots_u, u ),
-      clampBelowLastKnot( surface_.degree_v, surface_.knots_v, v ) );
+    const double clampedU =
+      clampBelowLastKnot( surface_.degree_u, surface_.knots_u, u );
+    const double clampedV =
+      clampBelowLastKnot( surface_.degree_v, surface_.knots_v, v );
+
+    glm::dvec3 result;
+
+    if ( fastPath_ ) {
+
+      const int spanU =
+        tinynurbsSpan( surface_.degree_u, surface_.knots_u, clampedU );
+      const int spanV =
+        tinynurbsSpan( surface_.degree_v, surface_.knots_v, clampedV );
+
+      double dersU[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ];
+      double dersV[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ];
+
+      derBasis( surface_.degree_u, spanU, surface_.knots_u, clampedU, dersU );
+      derBasis( surface_.degree_v, spanV, surface_.knots_v, clampedV, dersV );
+
+      glm::dvec3 du3;
+      glm::dvec3 dv3;
+
+      firstDerivatives( spanU, spanV, dersU, dersV, du3, dv3 );
+
+      // tinynurbs::surfaceNormal: cross( ptder( 0, 1 ), ptder( 1, 0 ) ).
+      result = glm::cross( dv3, du3 );
+
+      const double length = glm::length( result );
+
+      if ( !tinynurbs::util::close( length, 0.0 ) ) {
+        result /= length;
+      }
+
+    } else {
+
+      result = tinynurbs::surfaceNormal( surface_, clampedU, clampedV );
+    }
 
     if ( !std::isfinite( result.x ) ||
          !std::isfinite( result.y ) ||
@@ -174,6 +235,102 @@ struct RationalSurfaceEvaluator {
     }
 
     return result;
+  }
+
+  /**
+   * The basis functions and their first derivatives at one (u, v), kept so
+   * that a point and the tangents AT THE SAME PARAMETERS share them.
+   *
+   * See pointKeepingBasis(): the inverse solve evaluates a trial point, and
+   * when the trial is accepted asks for the tangents at exactly that point
+   * on its next iteration. Both start from the same basis functions - the
+   * zeroth row of derBasis IS basis(), computed by the same recurrence in
+   * the same order - so evaluating them once is a cache, not an
+   * approximation.
+   */
+  struct BasisAt {
+    int    spanU = 0;
+    int    spanV = 0;
+    double u     = 0.0;
+    double v     = 0.0;
+    double dersU[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ];
+    double dersV[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ];
+
+    // The u-contraction of the basis VALUES for each v index - firstDerivatives'
+    // k = 0 pass, which point evaluation has already done in the same order.
+    glm::dvec4 temp0[ NURBS_MAX_STACK_DEGREE + 1 ];
+  };
+
+  /**
+   * point( u, v ), bit for bit, leaving the basis and its derivatives in
+   * `basisAt` for tangentFromBasis().
+   *
+   * Bitwise equal to point() because the arithmetic is the same: the
+   * zeroth derivative row of derBasis is produced by the same Cox-de Boor
+   * recurrence as basis() (same sums, same divisions, same order), and the
+   * contraction below accumulates in point()'s order - over u within each
+   * v, starting from zero, then over v. Off the fast path there is no basis
+   * to keep, and this is point() itself.
+   *
+   * @return false when the basis was not kept (tinynurbs fallback), in which
+   *   case tangentFromBasis() must not be called with it.
+   */
+  bool pointKeepingBasis( double u, double v, glm::dvec3& result, BasisAt& basisAt ) const {
+
+    if ( !fastPath_ ) {
+      result = point( u, v );
+      return false;
+    }
+
+    const uint32_t degreeU = surface_.degree_u;
+    const uint32_t degreeV = surface_.degree_v;
+
+    basisAt.u     = u;
+    basisAt.v     = v;
+    basisAt.spanU = findSpan( degreeU, surface_.knots_u, u );
+    basisAt.spanV = findSpan( degreeV, surface_.knots_v, v );
+
+    derBasis( degreeU, basisAt.spanU, surface_.knots_u, u, basisAt.dersU );
+    derBasis( degreeV, basisAt.spanV, surface_.knots_v, v, basisAt.dersV );
+
+    glm::dvec4 pointw( 0.0 );
+
+    for ( uint32_t l = 0; l <= degreeV; ++l ) {
+
+      glm::dvec4 temp( 0.0 );
+
+      for ( uint32_t k = 0; k <= degreeU; ++k ) {
+
+        temp +=
+            basisAt.dersU[ 0 ][ k ] *
+            controlPointW( basisAt.spanU - degreeU + k, basisAt.spanV - degreeV + l );
+      }
+
+      basisAt.temp0[ l ] = temp;
+
+      pointw += basisAt.dersV[ 0 ][ l ] * temp;
+    }
+
+    result = glm::dvec3( pointw ) / pointw.w;
+
+    return true;
+  }
+
+  /**
+   * tangent( basisAt.u, basisAt.v ), bit for bit, from a basis kept by
+   * pointKeepingBasis() - same spans, same derBasis output, same
+   * contraction and normalization as tangent().
+   */
+  std::tuple< glm::dvec3, glm::dvec3 > tangentFromBasis( const BasisAt& basisAt ) const {
+
+    glm::dvec3 du3;
+    glm::dvec3 dv3;
+
+    firstDerivatives(
+      basisAt.spanU, basisAt.spanV, basisAt.dersU, basisAt.dersV, du3, dv3,
+      basisAt.temp0 );
+
+    return normalizedTangents( du3, dv3 );
   }
 
   /**
@@ -462,6 +619,38 @@ struct RationalSurfaceEvaluator {
     derBasis( degreeU, spanU, surface_.knots_u, u, dersU );
     derBasis( degreeV, spanV, surface_.knots_v, v, dersV );
 
+    glm::dvec3 du3;
+    glm::dvec3 dv3;
+
+    firstDerivatives( spanU, spanV, dersU, dersV, du3, dv3 );
+
+    return normalizedTangents( du3, dv3 );
+  }
+
+ private:
+
+  /**
+   * The unnormalized first partials S_u and S_v from basis derivatives at
+   * ( spanU, spanV ). Moved verbatim out of tangent() so that tangent(),
+   * tangentFromBasis() and normal() share one copy of the arithmetic their
+   * bitwise equalities rest on.
+   *
+   * `keptTemp0`, when given, is the k = 0 pass below as pointKeepingBasis
+   * already computed it - the same products summed in the same order from
+   * the same zero - so it is used instead of being recomputed.
+   */
+  void firstDerivatives(
+      int spanU,
+      int spanV,
+      const double ( &dersU )[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ],
+      const double ( &dersV )[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ],
+      glm::dvec3& du3,
+      glm::dvec3& dv3,
+      const glm::dvec4* keptTemp0 = nullptr ) const {
+
+    uint32_t degreeU = surface_.degree_u;
+    uint32_t degreeV = surface_.degree_v;
+
     // Homogeneous surface derivatives, mirroring
     // tinynurbs::internal::surfaceDerivatives with num_ders = 1.
     glm::dvec4 homoDers[ 2 ][ 2 ] = {
@@ -476,6 +665,11 @@ struct RationalSurfaceEvaluator {
     for ( uint32_t k = 0; k <= du; ++k ) {
 
       for ( uint32_t s = 0; s <= degreeV; ++s ) {
+
+        if ( k == 0 && keptTemp0 != nullptr ) {
+          temp[ s ] = keptTemp0[ s ];
+          continue;
+        }
 
         temp[ s ] = glm::dvec4( 0.0 );
 
@@ -504,10 +698,14 @@ struct RationalSurfaceEvaluator {
     // than dividing; mirror that exactly so results stay bit-identical.
     double     wInv  = 1.0 / homoDers[ 0 ][ 0 ].w;
     glm::dvec3 s     = glm::dvec3( homoDers[ 0 ][ 0 ] ) * wInv;
-    glm::dvec3 du3   = ( glm::dvec3( homoDers[ 1 ][ 0 ] ) -
-                         homoDers[ 1 ][ 0 ].w * s ) * wInv;
-    glm::dvec3 dv3   = ( glm::dvec3( homoDers[ 0 ][ 1 ] ) -
-                         homoDers[ 0 ][ 1 ].w * s ) * wInv;
+
+    du3 = ( glm::dvec3( homoDers[ 1 ][ 0 ] ) - homoDers[ 1 ][ 0 ].w * s ) * wInv;
+    dv3 = ( glm::dvec3( homoDers[ 0 ][ 1 ] ) - homoDers[ 0 ][ 1 ].w * s ) * wInv;
+  }
+
+  /** tinynurbs::surfaceTangent's normalization of the two partials. */
+  static std::tuple< glm::dvec3, glm::dvec3 > normalizedTangents(
+      glm::dvec3 du3, glm::dvec3 dv3 ) {
 
     double duLen = glm::length( du3 );
     double dvLen = glm::length( dv3 );
@@ -523,7 +721,46 @@ struct RationalSurfaceEvaluator {
     return std::make_tuple( du3, dv3 );
   }
 
- private:
+  /**
+   * tinynurbs::findSpan, copied rather than called so normal() can use it
+   * without tinynurbs' heap-allocating evaluation around it. Its epsilon
+   * guards at the domain ends are NOT this evaluator's findSpan's exact
+   * ones, and normal() must reproduce tinynurbs' span choice to reproduce
+   * its normals bit for bit - see normal(). Only ever called with a
+   * parameter already clamped below the last knot, which is what keeps the
+   * binary search from the non-terminating case findSpan's comment
+   * describes.
+   */
+  static int tinynurbsSpan(
+      uint32_t degree, const std::vector< double >& knots, double u ) {
+
+    int n = static_cast< int >( knots.size() ) - static_cast< int >( degree ) - 2;
+
+    if ( u > ( knots[ n + 1 ] - std::numeric_limits< double >::epsilon() ) ) {
+      return n;
+    }
+
+    if ( u < ( knots[ degree ] + std::numeric_limits< double >::epsilon() ) ) {
+      return static_cast< int >( degree );
+    }
+
+    int low  = static_cast< int >( degree );
+    int high = n + 1;
+    int mid  = ( low + high ) / 2;
+
+    while ( u < knots[ mid ] || u >= knots[ mid + 1 ] ) {
+
+      if ( u < knots[ mid ] ) {
+        high = mid;
+      } else {
+        low = mid;
+      }
+
+      mid = ( low + high ) / 2;
+    }
+
+    return mid;
+  }
 
   const glm::dvec4& controlPointW( size_t i, size_t j ) const {
     return homogeneous_[ i * cols_ + j ];
