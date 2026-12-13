@@ -1737,6 +1737,44 @@ void testTheComparisonHandsBackItsEarClippedSeed() {
 }  // namespace
 
 /**
+ * buildRibbon with u and v swapped, and the long legs' v nudged by +-1e-7
+ * alternately - the noise a real trim carries once the inverse solve lands on
+ * the domain edge, and enough to make the v sweep refuse the face. The two
+ * turning points stay exactly on their corners.
+ *
+ * @param steps  Passed to buildRibbon.
+ * @param uWidth Passed to buildRibbon; after the swap it is the ribbon's
+ *               extent in v, across the legs.
+ * The 3D points are buildRibbon's, unswapped: the helix is the same surface
+ * whichever parameter is called u.
+ */
+WingedEdgeMesh< ParameterVertex > buildRibbonAlongU( size_t steps,
+                                                     double uWidth ) {
+
+  WingedEdgeMesh< ParameterVertex > mesh = buildRibbon( steps, uWidth, false );
+
+  for ( size_t at = 0; at < mesh.vertices.size(); ++at ) {
+
+    glm::dvec2& uv = mesh.vertices[ at ].uv;
+
+    std::swap( uv.x, uv.y );
+
+    if ( uv.y == 0.0 || uv.y == uWidth ) {
+
+      const bool turning = uv.x == 0.0 || uv.x == 1.0;
+
+      if ( !turning ) {
+        uv.y += ( ( at % 2 ) == 0 ? 1e-7 : -1e-7 ) * ( uv.y == 0.0 ? 1.0 : -1.0 );
+        uv.y  = std::clamp( uv.y, 0.0, uWidth );
+      }
+    }
+
+  }
+
+  return mesh;
+}
+
+/**
  * A ribbon whose long legs run along U, not V (bldrs-ai/conway#866).
  *
  * The fixture is the ordinary ribbon with u and v swapped, so its long legs
@@ -1757,27 +1795,9 @@ void testRibbonAlongUIsSweptAlongU() {
 
   printf( "\n== a ribbon along u is swept along u ==\n" );
 
-  WingedEdgeMesh< ParameterVertex > mesh = buildRibbon( 24, 1.0, false );
+  WingedEdgeMesh< ParameterVertex > mesh = buildRibbonAlongU( 24, 1.0 );
 
   const size_t boundaryCount = mesh.vertices.size();
-
-  for ( size_t at = 0; at < boundaryCount; ++at ) {
-
-    glm::dvec2& uv = mesh.vertices[ at ].uv;
-
-    std::swap( uv.x, uv.y );
-
-    // Leg vertices only: the two turning points stay exactly on the corner.
-    if ( uv.y == 0.0 || uv.y == 1.0 ) {
-
-      const bool turning = uv.x == 0.0 || uv.x == 1.0;
-
-      if ( !turning ) {
-        uv.y += ( ( at % 2 ) == 0 ? 1e-7 : -1e-7 ) * ( uv.y == 0.0 ? 1.0 : -1.0 );
-        uv.y  = std::clamp( uv.y, 0.0, 1.0 );
-      }
-    }
-  }
 
   const std::vector< ParameterVertex > before(
     mesh.vertices.begin(), mesh.vertices.end() );
@@ -1863,6 +1883,134 @@ void testRibbonAlongUIsSweptAlongU() {
          "every triangle is wound the way the boundary is" );
 }
 
+/**
+ * The u sweep is kept only where it beats the ear-clipper (conway#868).
+ *
+ * A u-monotone face is not always one the ear-clipper got wrong. Measured on
+ * TestSetup_UltrasoundTransducerScattering.step face #750: the sweep's longest
+ * interior chord was 0.89 of the ear-clipped seed's, and the swept face
+ * refined to 0.7% over its true area, folded, where the ear-clipped one came
+ * within 0.1%. tryRibbonLoft now keeps the u sweep only below
+ * U_RIBBON_CHORD_FRACTION of the ear-clipped seed's longest interior chord.
+ *
+ * This ribbon is flat and four times wider (across the legs) than it is
+ * long, so every rung of the sweep spans the full width and so does every
+ * ear-clipped chord: the sweep gains nothing, and the face must go to the ear-clipper
+ * with that seed handed back, clipped from the real uvs. The 24-step ribbon
+ * in testRibbonAlongUIsSweptAlongU is the other side of the same gate.
+ */
+void testRibbonAlongUThatDoesNotBeatTheEarClipperIsRefused() {
+
+  printf( "\n== a u-ribbon no better than the ear-clipper is refused ==\n" );
+
+  WingedEdgeMesh< ParameterVertex > mesh = buildRibbonAlongU( 8, 4.0 );
+
+  const size_t boundaryCount = mesh.vertices.size();
+
+  // Flat, so the 3D chords the gate measures are the uv chords: a 1 x 4 patch
+  // with no coil for the ear-clipper's chords to cut across. (buildRibbon's
+  // helix is what makes the 24-step ribbon a win for the sweep.)
+  for ( size_t at = 0; at < boundaryCount; ++at ) {
+    const glm::dvec2 uv = mesh.vertices[ at ].uv;
+    mesh.vertices[ at ].point = glm::dvec3( uv.x, uv.y, 0.0 );
+  }
+
+  tinynurbs::RationalSurface3d surface = flatSurface();
+
+  conway::geometry::RationalNurbsInverseMethod solve( surface );
+
+  {
+    WingedEdgeMesh< ParameterVertex > probe = mesh;
+
+    check( !conway::geometry::tryRibbonLoftAlongV(
+             probe, solve, boundaryCount, nullptr ),
+           "the v sweep refuses the fixture (so the u path is what is tested)" );
+  }
+
+  // The precondition that makes the refusal mean something: with no chord
+  // gate the u sweep DOES take this face. Checked on transposed uvs, which is
+  // exactly what tryRibbonLoft hands the v sweep for its second attempt.
+  {
+    WingedEdgeMesh< ParameterVertex > probe = mesh;
+
+    for ( size_t at = 0; at < boundaryCount; ++at ) {
+      std::swap( probe.vertices[ at ].uv.x, probe.vertices[ at ].uv.y );
+    }
+
+    check( conway::geometry::tryRibbonLoftAlongV(
+             probe, solve, boundaryCount, nullptr ),
+           "precondition: ungated, the u sweep would loft it" );
+  }
+
+  std::vector< uint32_t > seed;
+
+  const bool built =
+    conway::geometry::tryRibbonLoft( mesh, solve, boundaryCount, &seed );
+
+  check( !built, "the chord gate refuses it" );
+
+  check( mesh.triangles.empty(), "and it emits no triangles" );
+
+  std::vector< std::vector< std::array< double, 2 > > > outline( 1 );
+
+  for ( size_t at = 0; at < boundaryCount; ++at ) {
+    outline[ 0 ].push_back(
+      { mesh.vertices[ at ].uv.x, mesh.vertices[ at ].uv.y } );
+  }
+
+  check( seed == mapbox::earcut< uint32_t >( outline ),
+         "the ear-clipped seed handed back is the caller's own, from the real uvs" );
+}
+
+/**
+ * The chord measurement reads a bound's closing duplicate as its first vertex
+ * (codex on conway-geom#235).
+ *
+ * The bound is 0 (0,0), 1 (0.1,1), 2 (0.2,1), 3 (10,0), then 4 = a copy of 0,
+ * the way a trim that repeats its first point arrives. Its wrap edge, 3 -> 0,
+ * is 10 long; the only real chord, 0 -> 2, is about 1.02. An ear-clipper given
+ * the duplicate may name either copy, so both spellings of the wrap edge -
+ * through 0 and through 4 - must read as boundary. The count passed is 5, the
+ * duplicate included, which is what tryRibbonLoft hands it. Before the
+ * normalising, 0 -> 3 read as a chord and the measurement came out at 10,
+ * which inflates the ear-clipped side of the u-sweep gate.
+ */
+void testChordMeasurementReadsTheClosingDuplicateAsTheFirstVertex() {
+
+  printf( "\n== the chord measurement reads the closing duplicate as vertex 0 ==\n" );
+
+  WingedEdgeMesh< ParameterVertex > mesh;
+
+  const glm::dvec2 corners[ 4 ] = {
+    { 0.0, 0.0 }, { 0.1, 1.0 }, { 0.2, 1.0 }, { 10.0, 0.0 } };
+
+  for ( const glm::dvec2& corner : corners ) {
+    mesh.makeVertex(
+      ParameterVertex{ glm::dvec3( corner.x, corner.y, 0.0 ), corner } );
+  }
+
+  mesh.makeVertex( mesh.vertices[ 0 ] );
+
+  const double chord = glm::length( glm::dvec2( 0.2, 1.0 ) );
+
+  const double throughFirst =
+    conway::geometry::longestInteriorChord(
+      mesh, 5, { { 0, 1, 2 }, { 0, 2, 3 } } );
+
+  const double throughDuplicate =
+    conway::geometry::longestInteriorChord(
+      mesh, 5, { { 4, 1, 2 }, { 4, 2, 3 } } );
+
+  printf( "  through vertex 0 %.4f, through the duplicate %.4f, chord %.4f\n",
+          throughFirst, throughDuplicate, chord );
+
+  check( std::fabs( throughFirst - chord ) < 1e-12,
+         "the wrap edge spelled through vertex 0 is boundary" );
+
+  check( std::fabs( throughDuplicate - chord ) < 1e-12,
+         "the wrap edge spelled through the duplicate is boundary" );
+}
+
 int main() {
 
   testPlateauAtWrapIsNotAReversal();
@@ -1881,6 +2029,8 @@ int main() {
   testALongBoundaryEdgeDoesNotDecideTheComparison();
   testTheComparisonHandsBackItsEarClippedSeed();
   testRibbonAlongUIsSweptAlongU();
+  testRibbonAlongUThatDoesNotBeatTheEarClipperIsRefused();
+  testChordMeasurementReadsTheClosingDuplicateAsTheFirstVertex();
 
   if ( failures != 0 ) {
     printf( "\n%d check(s) failed\n", failures );
