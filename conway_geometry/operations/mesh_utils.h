@@ -7136,6 +7136,56 @@ inline bool splitByDiagonals(
 }
 
 /**
+ * The longest edge of a triangulation of a face's single trim bound that is
+ * NOT one of the bound's own edges, measured between the 3D points.
+ *
+ * Boundary edges are excluded because every triangulation of the bound has
+ * them - they say nothing about how the interior was tiled. What is left is
+ * the chords the triangulation chose, and a long chord across a curved face
+ * is the seed refinement has to repair. Used by the u-direction ribbon gate in
+ * tryRibbonLoft.
+ *
+ * @param mesh      The mesh whose first `count` vertices are the bound, in loop
+ *                  order (closing duplicate already dropped).
+ * @param count     Number of distinct boundary vertices.
+ * @param triangles Triangles over those vertices.
+ * @return the longest interior edge, 0 if every edge is a boundary edge.
+ */
+inline double longestInteriorChord(
+    const WingedEdgeMesh< ParameterVertex >&          mesh,
+    size_t                                            count,
+    const std::vector< std::array< uint32_t, 3 > >&   triangles ) {
+
+  const auto onBoundary = [ count ]( uint32_t from, uint32_t to ) {
+    const size_t lo = std::min( from, to );
+    const size_t hi = std::max( from, to );
+    return ( hi - lo == 1 ) || ( lo == 0 && hi + 1 == count );
+  };
+
+  double longest = 0.0;
+
+  for ( const std::array< uint32_t, 3 >& triangle : triangles ) {
+    for ( size_t at = 0; at < 3; ++at ) {
+
+      const uint32_t from = triangle[ at ];
+      const uint32_t to   = triangle[ ( at + 1 ) % 3 ];
+
+      if ( onBoundary( from, to ) ) {
+        continue;
+      }
+
+      longest =
+        std::max( longest,
+                  glm::distance( mesh.vertices[ from ].point,
+                                 mesh.vertices[ to ].point ) );
+    }
+  }
+
+  return longest;
+}
+
+
+/**
  * Triangulate a trimmed b-spline face whose chart boundary is v-monotone, or
  * can be CUT into v-monotone pieces along diagonals between its own vertices,
  * with a monotone sweep over those vertices instead of ear-clipping the chart.
@@ -7240,13 +7290,21 @@ inline bool splitByDiagonals(
  *                       ONLY on that branch, so a face that never reaches the
  *                       comparison leaves it untouched and the caller clips as
  *                       it always did. May be null.
+ * @param interiorChordCeiling A sweep whose longest interior edge (3D, edges
+ *                       along the boundary excluded) is not strictly below
+ *                       this is refused. Infinite by default, which is the
+ *                       v pass: there the sweep is the shipped behaviour and
+ *                       is not second-guessed. tryRibbonLoft sets it for the
+ *                       u pass only - see there for why.
  * @return true if the face was triangulated here, false to ear-clip it.
  */
 inline bool tryRibbonLoftAlongV(
     WingedEdgeMesh< ParameterVertex >& mesh,
     const RationalNurbsInverseMethod&  solve,
     size_t                             boundaryCount,
-    std::vector< uint32_t >*           earClippedSeed ) {
+    std::vector< uint32_t >*           earClippedSeed,
+    double                             interiorChordCeiling =
+      std::numeric_limits< double >::infinity() ) {
 
   (void)solve;
 
@@ -7550,12 +7608,22 @@ inline bool tryRibbonLoftAlongV(
     return false;
   }
 
+  if ( interiorChordCeiling < std::numeric_limits< double >::infinity() &&
+       !( longestInteriorChord( mesh, count, swept ) <
+          interiorChordCeiling ) ) {
+    return false;
+  }
+
   for ( const std::array< uint32_t, 3 >& triangle : swept ) {
     mesh.makeTriangle( triangle[ 0 ], triangle[ 1 ], triangle[ 2 ] );
   }
 
   return true;
 }
+
+// The u sweep is kept only where its longest interior chord is below this
+// fraction of the ear-clipped seed's. Measured basis in tryRibbonLoft's doc.
+inline constexpr double U_RIBBON_CHORD_FRACTION = 0.5;
 
 /**
  * tryRibbonLoftAlongV, and where that refuses, the same sweep along u
@@ -7593,7 +7661,24 @@ inline bool tryRibbonLoftAlongV(
  * triangles keep their orientation relative to the boundary. v goes first, so
  * every face the v sweep accepts is triangulated exactly as before; only a
  * face it refuses gets the second attempt. The ear-clipped seed handed back
- * is the v pass's, clipped from the real uvs.
+ * is clipped from the real uvs, whichever pass decides.
+ *
+ * THE u SWEEP MUST EARN ITS PLACE. A face that is u-monotone is not always
+ * one the ear-clipper got wrong. TestSetup_UltrasoundTransducerScattering
+ * .step face #750, a 40x7 b-spline blend whose trimmed area is 2,191.4 mm2,
+ * ear-clips and refines to 2,193.2 mm2; swept along u it refines to
+ * 2,207.1 mm2, folded, and the fold showed as specks in the visual diff
+ * (conway#868). What separates it from the Right_Hand faces is the seed's
+ * longest interior chord, in 3D. Swept against ear-clipped, the Right_Hand
+ * faces measure 5.7 vs 68.3 mm (#18808), 6.5 vs 73.1 (#18934), 4.8 vs 73.7
+ * (#18936), 10.4 vs 82.5 (#18945) and 10.0 vs 79.0 (#18810): ratios 0.06 to
+ * 0.13, the ear-clipper's chords crossing the whole fillet. #750 measures
+ * 42.2 vs 47.6, 0.89: the ear-clipper's chords were no worse than the
+ * sweep's, and the sweep's long fans are what refinement folded. So the u
+ * sweep is kept only where it at least halves the ear-clipped seed's longest
+ * interior chord (U_RIBBON_CHORD_FRACTION). The decomposed v branch's own
+ * comparison uses 0.9, which #750 would pass; the bar here is stricter
+ * because the u sweep is new and a 10% gain is not evidence it is better.
  */
 inline bool tryRibbonLoft(
     WingedEdgeMesh< ParameterVertex >& mesh,
@@ -7605,6 +7690,40 @@ inline bool tryRibbonLoft(
     return true;
   }
 
+  // The seed the fallback would ear-clip, from the real uvs and over the same
+  // polygon the caller clips (closing duplicate included). The v pass leaves
+  // it here when it reached its own comparison; otherwise clip it now. Either
+  // way it is handed back below, so a refused face is still clipped once.
+  std::vector< uint32_t > ears;
+
+  if ( earClippedSeed != nullptr && !earClippedSeed->empty() ) {
+    ears = *earClippedSeed;
+  } else {
+
+    std::vector< std::vector< std::array< double, 2 > > > outline( 1 );
+
+    outline[ 0 ].reserve( boundaryCount );
+
+    for ( size_t at = 0; at < boundaryCount; ++at ) {
+      outline[ 0 ].push_back(
+        { mesh.vertices[ at ].uv.x, mesh.vertices[ at ].uv.y } );
+    }
+
+    conway::AllocTagScope earcutTag( conway::AllocSite::Earcut );
+    ears = mapbox::earcut< uint32_t >( outline );
+  }
+
+  std::vector< std::array< uint32_t, 3 > > earTriangles;
+
+  earTriangles.reserve( ears.size() / 3 );
+
+  for ( size_t at = 0; at + 2 < ears.size(); at += 3 ) {
+    earTriangles.push_back( { ears[ at ], ears[ at + 1 ], ears[ at + 2 ] } );
+  }
+
+  const double earChord =
+    longestInteriorChord( mesh, boundaryCount, earTriangles );
+
   const auto transpose = [ & ]() {
     for ( size_t at = 0; at < boundaryCount; ++at ) {
       std::swap( mesh.vertices[ at ].uv.x, mesh.vertices[ at ].uv.y );
@@ -7614,12 +7733,18 @@ inline bool tryRibbonLoft(
   transpose();
 
   const bool lofted =
-    tryRibbonLoftAlongV( mesh, solve, boundaryCount, nullptr );
+    tryRibbonLoftAlongV(
+      mesh, solve, boundaryCount, nullptr,
+      U_RIBBON_CHORD_FRACTION * earChord );
 
   transpose();
 
-  if ( lofted && earClippedSeed != nullptr ) {
-    earClippedSeed->clear();
+  if ( earClippedSeed != nullptr ) {
+    if ( lofted ) {
+      earClippedSeed->clear();
+    } else {
+      *earClippedSeed = std::move( ears );
+    }
   }
 
   return lofted;
