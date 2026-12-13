@@ -1736,6 +1736,133 @@ void testTheComparisonHandsBackItsEarClippedSeed() {
 
 }  // namespace
 
+/**
+ * A ribbon whose long legs run along U, not V (bldrs-ai/conway#866).
+ *
+ * The fixture is the ordinary ribbon with u and v swapped, so its long legs
+ * hold v at 0 and 1 - and, as a real trim does once the inverse solve lands
+ * on the domain edge, they hold it only up to noise: each leg vertex is
+ * nudged by +-1e-7 in v, alternately. That noise is a v-reversal at every
+ * vertex, so the v sweep refuses the face (checked here, so this test keeps
+ * exercising the u path rather than passing on the v one), and before the u
+ * sweep it went to the ear-clipper - on Right_Hand #18808 a fillet whose
+ * ear-clipped seed folded to 2.4x the face's area.
+ *
+ * The u sweep must loft it, tile it exactly once, keep every triangle wound
+ * the way the boundary is, and hand back the uvs exactly as it found them:
+ * it transposes them in place to sweep, and an unrestored uv would move every
+ * later refinement vertex.
+ */
+void testRibbonAlongUIsSweptAlongU() {
+
+  printf( "\n== a ribbon along u is swept along u ==\n" );
+
+  WingedEdgeMesh< ParameterVertex > mesh = buildRibbon( 24, 1.0, false );
+
+  const size_t boundaryCount = mesh.vertices.size();
+
+  for ( size_t at = 0; at < boundaryCount; ++at ) {
+
+    glm::dvec2& uv = mesh.vertices[ at ].uv;
+
+    std::swap( uv.x, uv.y );
+
+    // Leg vertices only: the two turning points stay exactly on the corner.
+    if ( uv.y == 0.0 || uv.y == 1.0 ) {
+
+      const bool turning = uv.x == 0.0 || uv.x == 1.0;
+
+      if ( !turning ) {
+        uv.y += ( ( at % 2 ) == 0 ? 1e-7 : -1e-7 ) * ( uv.y == 0.0 ? 1.0 : -1.0 );
+        uv.y  = std::clamp( uv.y, 0.0, 1.0 );
+      }
+    }
+  }
+
+  const std::vector< ParameterVertex > before(
+    mesh.vertices.begin(), mesh.vertices.end() );
+
+  tinynurbs::RationalSurface3d surface = flatSurface();
+
+  conway::geometry::RationalNurbsInverseMethod solve( surface );
+
+  {
+    WingedEdgeMesh< ParameterVertex > probe = mesh;
+
+    check( !conway::geometry::tryRibbonLoftAlongV(
+             probe, solve, boundaryCount, nullptr ),
+           "the v sweep refuses the fixture (so the u path is what is tested)" );
+  }
+
+  std::vector< uint32_t > seed = { 1, 2, 3 };
+
+  const bool built =
+    conway::geometry::tryRibbonLoft( mesh, solve, boundaryCount, &seed );
+
+  check( built, "the u-ribbon lofts" );
+
+  if ( !built ) {
+    return;
+  }
+
+  check( seed.empty(),
+         "a face lofted by the u sweep hands back no ear-clipped seed" );
+
+  check( mesh.triangles.size() == boundaryCount - 2,
+         "n - 2 triangles: boundary vertices only" );
+
+  size_t restored = 0;
+
+  for ( size_t at = 0; at < boundaryCount; ++at ) {
+    if ( mesh.vertices[ at ].uv == before[ at ].uv &&
+         mesh.vertices[ at ].point == before[ at ].point ) {
+      ++restored;
+    }
+  }
+
+  check( restored == boundaryCount,
+         "every boundary uv is handed back exactly as it was" );
+
+  double shoelace = 0.0;
+
+  for ( size_t at = 0; at < boundaryCount; ++at ) {
+    const glm::dvec2 a = mesh.vertices[ at ].uv;
+    const glm::dvec2 b = mesh.vertices[ ( at + 1 ) % boundaryCount ].uv;
+    shoelace += ( a.x * b.y ) - ( b.x * a.y );
+  }
+
+  shoelace *= 0.5;
+
+  double signedSum   = 0.0;
+  double absoluteSum = 0.0;
+  size_t againstLoop = 0;
+
+  for ( const conway::geometry::ConnectedTriangle& triangle : mesh.triangles ) {
+
+    const glm::dvec2 a = mesh.vertices[ triangle.vertices[ 0 ] ].uv;
+    const glm::dvec2 b = mesh.vertices[ triangle.vertices[ 1 ] ].uv;
+    const glm::dvec2 c = mesh.vertices[ triangle.vertices[ 2 ] ].uv;
+
+    const double area =
+      0.5 * ( ( ( b.x - a.x ) * ( c.y - a.y ) ) -
+              ( ( c.x - a.x ) * ( b.y - a.y ) ) );
+
+    signedSum   += area;
+    absoluteSum += std::fabs( area );
+
+    if ( area * shoelace < 0.0 ) {
+      ++againstLoop;
+    }
+  }
+
+  check( std::fabs( ( absoluteSum / std::fabs( shoelace ) ) - 1.0 ) < 1e-9,
+         "the triangles tile the boundary exactly once" );
+
+  check( againstLoop == 0 &&
+           std::fabs( ( signedSum / shoelace ) - 1.0 ) < 1e-9,
+         "every triangle is wound the way the boundary is" );
+}
+
 int main() {
 
   testPlateauAtWrapIsNotAReversal();
@@ -1753,6 +1880,7 @@ int main() {
   testOscillatingBoundaryIsRefusedByTheSeedComparison();
   testALongBoundaryEdgeDoesNotDecideTheComparison();
   testTheComparisonHandsBackItsEarClippedSeed();
+  testRibbonAlongUIsSweptAlongU();
 
   if ( failures != 0 ) {
     printf( "\n%d check(s) failed\n", failures );

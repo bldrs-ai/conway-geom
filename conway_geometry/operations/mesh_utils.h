@@ -4143,16 +4143,12 @@ constexpr double MIN_STEP            = 1e-9;
 /**
  * Iteration ceiling for the solve.
  *
- * Worth knowing what it now means: against the old absolute target every call
- * converged (382,831 of 382,919 on Arty_Z7, mean 8.8 iterations). Against a
- * target scaled to the surface, 72.8% of calls reach this ceiling still
- * improving - they land around 5% of the tessellation deflection target,
- * which is all the refinement needs, but three decades under the surface is
- * more than 50 Gauss-Newton steps will reach. That is 15.3M iterations where
- * there were 3.4M, and it is why the net win on Arty_Z7 is 16% rather than
- * more. Raising this ceiling would cost time and buy nothing;
- * RELATIVE_INVERSE_ERROR is the dial worth measuring if the solve ever
- * needs to be cheaper.
+ * History worth keeping: with unit tangents in the Jacobian (fixed under
+ * bldrs-ai/conway#866, see solveFromSeed) the descent was linear at best,
+ * and against the surface-scaled target 82% of calls on Arty_Z7 hit this
+ * ceiling - 25.8M iterations, most of the STEP geometry time. With the true
+ * partials, 35 of 354k calls reach it. A call that does now is genuinely
+ * stuck, so raising the ceiling would buy nothing.
  */
 constexpr size_t MAX_ITERATION       = 50;
 
@@ -4961,7 +4957,24 @@ struct RationalNurbsInverseMethod {
           // convergence_error". That allowance predates this change and is
           // deliberate - on a closed surface the two branches are the same
           // 3D point - but it is what the guarantee actually is.
-          if ( refinedDistance2 < solvedDistance2 ) {
+          //
+          // "Lower" means lower by more than convergence_error, the same
+          // allowance seamContinuousSolution grants. A plain `<` was enough
+          // while the descent could not leave the coarse sample's sheet: from
+          // a sample a whole turn away it stopped at 0.979 against the
+          // ordinary path's 0.020, and the comparison was never close. With
+          // the descent on the surface's true partials (conway#866) it now
+          // crosses sheets and finds the ordinary path's own foot point,
+          // lower by 7e-17 - an equivalent answer that `<` would accept,
+          // moving the uv 7e-12 for nothing (inverse_wrong_sheet_test, the
+          // false-trigger case). That is a noise-level swap, the hazard the
+          // gate above is written against; a real wrong-sheet recovery
+          // improves by about the sheet spacing.
+          const double solvedDistance = std::sqrt( solvedDistance2 );
+          const double improvedBound  = solvedDistance - convergence_error;
+
+          if ( improvedBound > 0.0 &&
+               refinedDistance2 < improvedBound * improvedBound ) {
             solution        = refined;
             solvedDistance2 = refinedDistance2;
           }
@@ -5240,24 +5253,24 @@ struct RationalNurbsInverseMethod {
 
     double damping = 1e-6;
 
-    // THE ACCEPTED TRIAL'S BASIS, KEPT FOR THE NEXT ITERATION'S TANGENTS
+    // THE ACCEPTED TRIAL'S BASIS, KEPT FOR THE NEXT ITERATION'S PARTIALS
     // (bldrs-ai/conway#866).
     //
-    // Every iteration asks for the tangents at `bestGuess`, and from the
+    // Every iteration asks for the partials at `bestGuess`, and from the
     // second iteration on `bestGuess` is the trial the previous iteration
     // accepted - whose basis functions the line search below has just
-    // computed to evaluate it. tangent() would compute them again from
+    // computed to evaluate it. partials() would compute them again from
     // scratch. So each trial is evaluated with pointKeepingBasis, which
     // returns point()'s value bit for bit and leaves the basis and its first
-    // derivatives behind, and the next iteration's tangents come from that.
+    // derivatives behind, and the next iteration's partials come from that.
     // Two slots, swapped on accept, so a rejected trial never overwrites the
     // basis of the point the descent is actually standing on.
     //
     // A cache, not an approximation: see pointKeepingBasis and
-    // tangentFromBasis for why both are bitwise the functions they replace.
-    // Measured on Arty_Z7.stp, where these solves are ~8s of the geometry
-    // time (25.8M iterations, ~1% of trials rejected), it removes one
-    // basis-and-contraction evaluation per iteration.
+    // partialsFromBasis for why both are bitwise the functions they replace.
+    // It removes one basis-and-contraction evaluation per iteration; it was
+    // measured when Arty_Z7.stp ran 25.8M iterations, before the Jacobian
+    // fix below took that to 585k, so it matters far less than it did.
     RationalSurfaceEvaluator::BasisAt basisSlots[ 2 ];
     int  acceptedSlot  = -1;   // slot holding bestGuess's basis, or -1
     int  trialSlot     = 0;
@@ -5275,10 +5288,26 @@ struct RationalNurbsInverseMethod {
         break;
       }
 
+      // The TRUE partials, not unit tangents (bldrs-ai/conway#866). The step
+      // below solves J^T J d = J^T e for a change of parameter, so J has to
+      // be dS/d(u,v). Unit tangents make d a LENGTH applied as a parameter:
+      // too long by |dS/du| where that is under one, so the line search
+      // halves it back, and too short where it is over one, so the descent
+      // crawls - converging linearly at best, and not at all at a clamped
+      // edge, where the coupled step's free component assumes a move the
+      // clamp then refuses.
+      //
+      // Measured on Arty_Z7.stp with unit tangents: 489k of 600k solves ran
+      // out MAX_ITERATION, 25.8M iterations in all, and at the ceiling the
+      // residual still leaned at least 30 degrees off the surface normal on
+      // 99.9% of them - nowhere near a minimum, just slow. With the true
+      // partials: 35 solves reach the ceiling and 585k iterations in all,
+      // and fewer solves are needed (354k), because the primary descent now
+      // converges and the retry tiers in operator() stop firing.
       auto [dU, dV] =
         acceptedSlot >= 0 ?
-          evaluator.tangentFromBasis( basisSlots[ acceptedSlot ] ) :
-          evaluator.tangent( bestGuess.x, bestGuess.y );
+          evaluator.partialsFromBasis( basisSlots[ acceptedSlot ] ) :
+          evaluator.partials( bestGuess.x, bestGuess.y );
 
       glm::dmat2x3 jacobianT( dU, dV ); // Jacobian
       glm::dmat3x2 jacobian = glm::transpose( jacobianT );   // Transposed Jacobian
@@ -7213,7 +7242,7 @@ inline bool splitByDiagonals(
  *                       it always did. May be null.
  * @return true if the face was triangulated here, false to ear-clip it.
  */
-inline bool tryRibbonLoft(
+inline bool tryRibbonLoftAlongV(
     WingedEdgeMesh< ParameterVertex >& mesh,
     const RationalNurbsInverseMethod&  solve,
     size_t                             boundaryCount,
@@ -7526,6 +7555,74 @@ inline bool tryRibbonLoft(
   }
 
   return true;
+}
+
+/**
+ * tryRibbonLoftAlongV, and where that refuses, the same sweep along u
+ * (bldrs-ai/conway#866).
+ *
+ * Everything above sweeps in v, so it recognises a ribbon whose two long legs
+ * run along v. A strip whose legs run along u - a fillet, say, with its arc
+ * in v and its length in u - is just as much a ribbon, but its long legs ARE
+ * its v-extremes: they hold v at the domain's ends up to the inverse solve's
+ * noise, every wobble of that noise is a v-break, and the face falls back to
+ * the ear-clipper, whose seed is then chords across the arc. Measured on
+ * Right_Hand.step face #18808, a fillet whose trimmed area is 326 mm2: the
+ * ear-clipped seed is 1,199 mm2 of chords, and refinement leaves 781 mm2 of
+ * folded mesh - the dark crescent on the palm in the visual diff. Its
+ * boundary is cleanly u-monotone - u rises along one long leg and falls along
+ * the other - and swept along u it tiles with no chord at all.
+ *
+ * It was not visible before the solve was made accurate (solveFromSeed's
+ * Jacobian, same issue): the old solve left those legs' v ~1e-4 off the
+ * domain ends, a different noise, and refinement happened to bring a seed of
+ * 699 mm2 of chords down to 335 mm2 - still 3% over, and luck rather than
+ * design. Swept along u it comes out at 325 mm2.
+ *
+ * Four more Right_Hand faces the ear-clipper folded and the u sweep emits to
+ * within 1% of a dense scan of the trimmed region, in mm2, ear-clipped (with
+ * the accurate solve) -> swept (scan): #18934 825 -> 734 (736), #18936
+ * 138 -> 122 (122), #18945 75.5 -> 61.5 (61.8), #18810 67.6 -> 59.2 (58.7).
+ * With this and the solve fix together, Right_Hand's overlapped edges in
+ * seam_census.mjs fall from 27 to 4.
+ *
+ * The u sweep is the v sweep run on transposed uvs - every gate, the earcut
+ * comparison and the coverage check included - so it inherits their
+ * soundness argument unchanged. Transposition reverses the loop's winding,
+ * and the sweep orients its triangles from the winding it measures, so the
+ * triangles keep their orientation relative to the boundary. v goes first, so
+ * every face the v sweep accepts is triangulated exactly as before; only a
+ * face it refuses gets the second attempt. The ear-clipped seed handed back
+ * is the v pass's, clipped from the real uvs.
+ */
+inline bool tryRibbonLoft(
+    WingedEdgeMesh< ParameterVertex >& mesh,
+    const RationalNurbsInverseMethod&  solve,
+    size_t                             boundaryCount,
+    std::vector< uint32_t >*           earClippedSeed ) {
+
+  if ( tryRibbonLoftAlongV( mesh, solve, boundaryCount, earClippedSeed ) ) {
+    return true;
+  }
+
+  const auto transpose = [ & ]() {
+    for ( size_t at = 0; at < boundaryCount; ++at ) {
+      std::swap( mesh.vertices[ at ].uv.x, mesh.vertices[ at ].uv.y );
+    }
+  };
+
+  transpose();
+
+  const bool lofted =
+    tryRibbonLoftAlongV( mesh, solve, boundaryCount, nullptr );
+
+  transpose();
+
+  if ( lofted && earClippedSeed != nullptr ) {
+    earClippedSeed->clear();
+  }
+
+  return lofted;
 }
 
 

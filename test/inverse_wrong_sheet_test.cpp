@@ -345,11 +345,14 @@ void testSeverityArmedRefinementRecoversTheSheet() {
  * any armed chord, and the tier runs on every call.
  *
  * It also cannot pass by accident. The refinement is centred on the COARSE
- * GRID sample, which on this ribbon sits a full turn away, so its own
- * descent ends at 0.979 against the ordinary path's 0.020 - 49x worse. Under
- * the accept rule that result is discarded; without it the answer would move
- * a whole turn. Both directions were measured before the constants below
- * were frozen.
+ * GRID sample, which on this ribbon sits a full turn away. With the
+ * unit-tangent Jacobian its descent stopped there at 0.979 against the
+ * ordinary path's 0.020, 49x worse, and the accept rule discarded it. With
+ * the true partials (conway#866) the descent crosses back to the ordinary
+ * path's own foot point and ends LOWER by 7e-17, an equivalent answer 7e-12
+ * away in uv. A plain "strictly lower" accept took it and this check failed;
+ * the rule now asks for an improvement of more than convergence_error. Both
+ * versions of the rule were run against this fixture.
  */
 void testFalseTriggerLeavesTheAnswerUnchanged() {
 
