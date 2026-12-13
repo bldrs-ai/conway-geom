@@ -7145,16 +7145,34 @@ inline bool splitByDiagonals(
  * is the seed refinement has to repair. Used by the u-direction ribbon gate in
  * tryRibbonLoft.
  *
- * @param mesh      The mesh whose first `count` vertices are the bound, in loop
- *                  order (closing duplicate already dropped).
- * @param count     Number of distinct boundary vertices.
- * @param triangles Triangles over those vertices.
+ * A bound that repeats its first point at the end is handled here, the way
+ * tryRibbonLoftAlongV drops it: the duplicate is detected and read as vertex
+ * 0. Without that, an ear-clipped edge from 0 to the last distinct vertex -
+ * the loop's own wrap edge, which the ear-clipper may name through either
+ * copy - reads as a chord, and a long one inflates the measurement (codex on
+ * conway-geom#235).
+ *
+ * @param mesh          The mesh whose first `boundaryCount` vertices are the
+ *                      bound, in loop order, closing duplicate or not.
+ * @param boundaryCount Number of boundary vertices, duplicate included.
+ * @param triangles     Triangles over those vertices.
  * @return the longest interior edge, 0 if every edge is a boundary edge.
  */
 inline double longestInteriorChord(
     const WingedEdgeMesh< ParameterVertex >&          mesh,
-    size_t                                            count,
+    size_t                                            boundaryCount,
     const std::vector< std::array< uint32_t, 3 > >&   triangles ) {
+
+  size_t count = boundaryCount;
+
+  if ( count > 1 &&
+       mesh.vertices[ count - 1 ].point == mesh.vertices[ 0 ].point ) {
+    --count;
+  }
+
+  const auto distinct = [ count ]( uint32_t index ) -> uint32_t {
+    return index == count ? 0 : index;
+  };
 
   const auto onBoundary = [ count ]( uint32_t from, uint32_t to ) {
     const size_t lo = std::min( from, to );
@@ -7167,8 +7185,12 @@ inline double longestInteriorChord(
   for ( const std::array< uint32_t, 3 >& triangle : triangles ) {
     for ( size_t at = 0; at < 3; ++at ) {
 
-      const uint32_t from = triangle[ at ];
-      const uint32_t to   = triangle[ ( at + 1 ) % 3 ];
+      const uint32_t from = distinct( triangle[ at ] );
+      const uint32_t to   = distinct( triangle[ ( at + 1 ) % 3 ] );
+
+      if ( from == to ) {
+        continue;
+      }
 
       if ( onBoundary( from, to ) ) {
         continue;
@@ -7721,6 +7743,8 @@ inline bool tryRibbonLoft(
     earTriangles.push_back( { ears[ at ], ears[ at + 1 ], ears[ at + 2 ] } );
   }
 
+  // Clipped WITH any closing duplicate, because that is the caller's polygon;
+  // longestInteriorChord reads the duplicate as vertex 0.
   const double earChord =
     longestInteriorChord( mesh, boundaryCount, earTriangles );
 
