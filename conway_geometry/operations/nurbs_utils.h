@@ -597,6 +597,67 @@ struct RationalSurfaceEvaluator {
    * Unit surface tangents along u and v, matching
    * tinynurbs::surfaceTangent( rational ).
    */
+  /**
+   * The surface's first partial derivatives dS/du and dS/dv at ( u, v ),
+   * NOT normalized - the Jacobian a Gauss-Newton solve in ( u, v ) needs.
+   *
+   * tangent() returns unit vectors, which is right for a direction (a
+   * normal, a frame) and wrong for a Jacobian: a step solved against unit
+   * tangents comes out in units of LENGTH and is then applied as a change of
+   * PARAMETER, so it is off by |dS/du| along u and |dS/dv| along v. See
+   * RationalNurbsInverseMethod::solveFromSeed (mesh_utils.h) for what that
+   * cost (bldrs-ai/conway#866).
+   *
+   * Same arithmetic as tangent() up to the normalization, through the same
+   * firstDerivatives(); above NURBS_MAX_STACK_DEGREE it is tinynurbs'
+   * surfaceDerivatives(), which surfaceTangent() normalizes.
+   */
+  std::tuple< glm::dvec3, glm::dvec3 > partials( double u, double v ) const {
+
+    if ( !fastPath_ ) {
+      const auto ders = tinynurbs::surfaceDerivatives(
+        surface_, 1,
+        clampBelowLastKnot( surface_.degree_u, surface_.knots_u, u ),
+        clampBelowLastKnot( surface_.degree_v, surface_.knots_v, v ) );
+      return std::make_tuple( glm::dvec3( ders( 1, 0 ) ), glm::dvec3( ders( 0, 1 ) ) );
+    }
+
+    uint32_t degreeU = surface_.degree_u;
+    uint32_t degreeV = surface_.degree_v;
+
+    int spanU = findSpan( degreeU, surface_.knots_u, u );
+    int spanV = findSpan( degreeV, surface_.knots_v, v );
+
+    double dersU[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ];
+    double dersV[ 2 ][ NURBS_MAX_STACK_DEGREE + 1 ];
+
+    derBasis( degreeU, spanU, surface_.knots_u, u, dersU );
+    derBasis( degreeV, spanV, surface_.knots_v, v, dersV );
+
+    glm::dvec3 du3;
+    glm::dvec3 dv3;
+
+    firstDerivatives( spanU, spanV, dersU, dersV, du3, dv3 );
+
+    return std::make_tuple( du3, dv3 );
+  }
+
+  /**
+   * partials( basisAt.u, basisAt.v ), bit for bit, from a basis kept by
+   * pointKeepingBasis() - as tangentFromBasis() is to tangent().
+   */
+  std::tuple< glm::dvec3, glm::dvec3 > partialsFromBasis( const BasisAt& basisAt ) const {
+
+    glm::dvec3 du3;
+    glm::dvec3 dv3;
+
+    firstDerivatives(
+      basisAt.spanU, basisAt.spanV, basisAt.dersU, basisAt.dersV, du3, dv3,
+      basisAt.temp0 );
+
+    return std::make_tuple( du3, dv3 );
+  }
+
   std::tuple< glm::dvec3, glm::dvec3 > tangent( double u, double v ) const {
 
     if ( !fastPath_ ) {

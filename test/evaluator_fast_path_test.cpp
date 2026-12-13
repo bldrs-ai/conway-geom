@@ -2,7 +2,7 @@
  * Bitwise-equality tests for RationalSurfaceEvaluator's shared-basis paths
  * (conway_geometry/operations/nurbs_utils.h), added for bldrs-ai/conway#866.
  *
- * Three functions there replace slower ones and claim to return EXACTLY what
+ * Four functions there replace slower ones and claim to return EXACTLY what
  * the slower one did, bit for bit, because the inverse solve and the shading
  * normals feed the regression digest and the GLB:
  *
@@ -10,7 +10,9 @@
  *     same clamped parameters (what normal() returned before it had a fast
  *     path, including the non-finite -> zero mapping);
  *   - pointKeepingBasis( u, v ), against point( u, v );
- *   - tangentFromBasis( basis kept at u, v ), against tangent( u, v ).
+ *   - tangentFromBasis( basis kept at u, v ), against tangent( u, v );
+ *   - partialsFromBasis( basis kept at u, v ), against partials( u, v ) -
+ *     and partials() against tinynurbs::surfaceDerivatives, to rounding.
  *
  * Equality is tested on the bit patterns (memcmp), not with a tolerance: a
  * tolerance would pass a change that moves a digest row. The surfaces are
@@ -31,6 +33,7 @@
  */
 #include "conway_geometry/operations/nurbs_utils.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -235,6 +238,32 @@ void randomSurfaces() {
 
         check( sameBits( keptU, expectedU ) && sameBits( keptV, expectedV ),
                "tangent " + where );
+
+        // partialsFromBasis() against partials(), bit for bit, and partials()
+        // against tinynurbs' own first derivatives to rounding: the inverse
+        // solve's Jacobian (bldrs-ai/conway#866) must be dS/du and dS/dv, not
+        // the unit tangents above, and its scale is the whole point.
+        const auto [ partialU, partialV ]   = evaluator.partials( u, v );
+        const auto [ keptPU, keptPV ]       = evaluator.partialsFromBasis( basis );
+
+        check( sameBits( keptPU, partialU ) && sameBits( keptPV, partialV ),
+               "partials " + where );
+
+        const auto ders = tinynurbs::surfaceDerivatives(
+          surface, 1,
+          RationalSurfaceEvaluator::clampBelowLastKnot(
+            surface.degree_u, surface.knots_u, u ),
+          RationalSurfaceEvaluator::clampBelowLastKnot(
+            surface.degree_v, surface.knots_v, v ) );
+
+        const auto near = []( const glm::dvec3& a, const glm::dvec3& b ) {
+          const double scale = std::max( { 1.0, glm::length( a ), glm::length( b ) } );
+          return glm::length( a - b ) <= 1e-9 * scale;
+        };
+
+        check( near( partialU, glm::dvec3( ders( 1, 0 ) ) ) &&
+                 near( partialV, glm::dvec3( ders( 0, 1 ) ) ),
+               "partials match tinynurbs " + where );
       }
     }
   }
