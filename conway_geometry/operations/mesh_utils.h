@@ -1547,6 +1547,429 @@ inline glm::dvec2 poleSafeStereographic(
   return glm::normalize( planar ) * radius;
 }
 
+/**
+ * A spherical face bounded by ONE loop, triangulated on the side its
+ * orientation names (bldrs-ai/conway#735).
+ *
+ * A single closed loop cuts a sphere into two regions, and nothing about the
+ * loop's POINTS says which one is the face: ISO 10303-42 decides it by
+ * direction. The face lies to the left of its bound when viewed from the side
+ * the face normal points to, and the face normal is the surface's outward
+ * normal reversed when same_sense is false.
+ *
+ * Neither older path reads that direction, so each returns whichever side
+ * it can represent:
+ *
+ *  - The trimmed unwrap CDTs the boundary samples alone in a (theta, phi)
+ *    chart and projects the triangles radially. Chords between boundary points
+ *    can only span the side of the loop facing away from the centre, so a
+ *    major cap - a ball end, most of a sphere - comes out as the minor cap
+ *    beside it. nist_ftc_06_asme1_rd #304 and #353: 562.76 mm2 each against
+ *    OCCT's 2,600.11, the two summing to the whole sphere.
+ *  - A region containing a pole of the file's own sphere frame has no image in
+ *    that chart at all. Right_Hand.step #19359, a 240-degree piece of a band
+ *    around the frame's y axis, came out as the rest of the sphere: 140.90 mm2
+ *    against 39.27.
+ *  - A loop at constant latitude (phi span 0), or a great circle, falls through
+ *    to the dual-hemisphere stereographic path, which picks a side by the
+ *    frame's equator. nist_ftc_06_asme1_rd #351, a hemisphere, came out
+ *    mirrored about the centre.
+ *
+ * Here the side is read off the loop. Its vector area about the centre,
+ * A = sum( u_i x u_i+1 ) over the unit directions, points (right-hand rule)
+ * into the region on the loop's left as seen from outside. So the face holds
+ * the direction s = +A/|A| when same_sense is true and -A/|A| when it is
+ * false. Projecting stereographically from -s, the face's far point, maps the
+ * face to a BOUNDED plane region, which is CDT'd with interior points placed
+ * on rings about s, then mapped back exactly. Stereographic projection keeps
+ * the outward orientation, so the image loop must run counter-clockwise
+ * (outward face normal) or clockwise (inward). If it does not, -s lies inside
+ * the face and the projection cannot hold it, so the path declines.
+ *
+ * Scope. Taken only where the older paths cannot produce the face:
+ *
+ *  - the face is the major side, i.e. it contains the antipode of the
+ *    boundary's mean direction (a great circle, its mean at the centre, counts
+ *    as major); or
+ *  - a pole of the sphere's frame (+-vecZ) lies in the face or on its
+ *    boundary, where the (theta, phi) chart has no image.
+ *
+ * Every other single-loop face (a minor cap or corner patch clear of the
+ * poles) keeps exactly the triangulation it had.
+ *
+ * @return true when the face was appended to `geometry`; false, having
+ * appended nothing, when the caller should take its previous path.
+ */
+inline bool triangulateSingleLoopSphereBySense(
+    Geometry &geometry,
+    const IfcBound3D &bound,
+    const IfcSurface &surface,
+    const glm::dvec3 &cent,
+    double radius,
+    const glm::dvec3 &vecZ,
+    double representationExtent ) {
+
+  // An IFC face does not declare its sense; with nothing to read the side
+  // off, keep the older behaviour.
+  if ( !surface.sameSenseKnown || !( radius > 0.0 ) || !std::isfinite( radius ) ) {
+    return false;
+  }
+
+  constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+
+  // Unit directions from the centre, consecutive duplicates removed, kept
+  // beside the file's own points so the boundary the mesh emits is exactly
+  // the one the neighbouring faces share.
+  std::vector< glm::dvec3 > unit;
+  std::vector< glm::dvec3 > world;
+
+  unit.reserve( bound.curve.points.size() );
+  world.reserve( bound.curve.points.size() );
+
+  constexpr double DUPLICATE_UNIT_DISTANCE = 1e-12;
+
+  for ( const glm::dvec3 &point : bound.curve.points ) {
+
+    glm::dvec3 delta  = point - cent;
+    double     length = glm::length( delta );
+
+    if ( !std::isfinite( length ) || length < radius * 1e-9 ) {
+      return false;
+    }
+
+    glm::dvec3 direction = delta / length;
+
+    if ( !unit.empty() &&
+         glm::length( direction - unit.back() ) <= DUPLICATE_UNIT_DISTANCE ) {
+      continue;
+    }
+
+    unit.push_back( direction );
+    world.push_back( point );
+  }
+
+  while ( unit.size() > 1 &&
+          glm::length( unit.front() - unit.back() ) <= DUPLICATE_UNIT_DISTANCE ) {
+    unit.pop_back();
+    world.pop_back();
+  }
+
+  const size_t count = unit.size();
+
+  if ( count < 3 ) {
+    return false;
+  }
+
+  glm::dvec3 vectorArea( 0.0 );
+  glm::dvec3 meanDirection( 0.0 );
+
+  for ( size_t where = 0; where < count; ++where ) {
+    vectorArea    += glm::cross( unit[ where ], unit[ ( where + 1 ) % count ] );
+    meanDirection += unit[ where ];
+  }
+
+  double vectorAreaLength = glm::length( vectorArea );
+
+  // Twice the projected area of the loop on the unit sphere. Below this the
+  // loop encloses nothing a direction could be read from.
+  if ( !( vectorAreaLength > 1e-12 ) ) {
+    return false;
+  }
+
+  const glm::dvec3 side =
+    ( vectorArea / vectorAreaLength ) * ( surface.sameSense ? 1.0 : -1.0 );
+
+  // Right-handed frame about `side`: e1 x e2 = side.
+  const glm::dvec3 seed =
+    std::abs( side.x ) < 0.9 ? glm::dvec3( 1.0, 0.0, 0.0 ) : glm::dvec3( 0.0, 1.0, 0.0 );
+  const glm::dvec3 e1 = glm::normalize( glm::cross( seed, side ) );
+  const glm::dvec3 e2 = glm::cross( side, e1 );
+
+  // Stereographic projection from -side onto the plane through the centre
+  // normal to side. -side itself has no image.
+  auto project = [&]( const glm::dvec3 &direction, glm::dvec2 &image ) -> bool {
+
+    double denominator = 1.0 + glm::dot( direction, side );
+
+    if ( !( denominator > 1e-12 ) ) {
+      return false;
+    }
+
+    image = glm::dvec2( glm::dot( direction, e1 ), glm::dot( direction, e2 ) ) / denominator;
+
+    return std::isfinite( image.x ) && std::isfinite( image.y );
+  };
+
+  auto unproject = [&]( const glm::dvec2 &image ) {
+
+    double squared = glm::dot( image, image );
+
+    return glm::normalize(
+      ( ( 2.0 * image.x ) * e1 + ( 2.0 * image.y ) * e2 + ( 1.0 - squared ) * side ) /
+      ( 1.0 + squared ) );
+  };
+
+  std::vector< glm::dvec2 > image( count );
+
+  for ( size_t where = 0; where < count; ++where ) {
+    if ( !project( unit[ where ], image[ where ] ) ) {
+      return false;
+    }
+  }
+
+  double twiceSignedArea = 0.0;
+
+  for ( size_t where = 0; where < count; ++where ) {
+
+    const glm::dvec2 &a = image[ where ];
+    const glm::dvec2 &b = image[ ( where + 1 ) % count ];
+
+    twiceSignedArea += ( a.x - image[ 0 ].x ) * ( b.y - image[ 0 ].y ) -
+                       ( b.x - image[ 0 ].x ) * ( a.y - image[ 0 ].y );
+  }
+
+  // The face is on the loop's left facing the face normal. Outward face normal
+  // (same_sense): the bounded side is on the left, so the image runs CCW.
+  // Inward: CW. Anything else means -side is inside the face.
+  if ( !( ( surface.sameSense ? twiceSignedArea : -twiceSignedArea ) > 0.0 ) ) {
+    return false;
+  }
+
+  // A self-crossing image has no well-defined inside for the CDT to keep.
+  // Quadratic, and only reached by single-loop spherical faces.
+  auto segmentsCross = []( const glm::dvec2 &a, const glm::dvec2 &b,
+                           const glm::dvec2 &c, const glm::dvec2 &d ) {
+
+    auto orient = []( const glm::dvec2 &p, const glm::dvec2 &q, const glm::dvec2 &r ) {
+      return ( q.x - p.x ) * ( r.y - p.y ) - ( q.y - p.y ) * ( r.x - p.x );
+    };
+
+    double d1 = orient( c, d, a );
+    double d2 = orient( c, d, b );
+    double d3 = orient( a, b, c );
+    double d4 = orient( a, b, d );
+
+    return ( ( d1 > 0 && d2 < 0 ) || ( d1 < 0 && d2 > 0 ) ) &&
+           ( ( d3 > 0 && d4 < 0 ) || ( d3 < 0 && d4 > 0 ) );
+  };
+
+  for ( size_t first = 0; first < count; ++first ) {
+    for ( size_t second = first + 2; second < count; ++second ) {
+
+      if ( first == 0 && second == count - 1 ) {
+        continue;
+      }
+
+      if ( segmentsCross(
+             image[ first ], image[ ( first + 1 ) % count ],
+             image[ second ], image[ ( second + 1 ) % count ] ) ) {
+        return false;
+      }
+    }
+  }
+
+  auto insideImage = [&]( const glm::dvec2 &point ) {
+
+    bool inside = false;
+
+    for ( size_t where = 0, previous = count - 1; where < count; previous = where++ ) {
+
+      const glm::dvec2 &a = image[ where ];
+      const glm::dvec2 &b = image[ previous ];
+
+      if ( ( a.y > point.y ) != ( b.y > point.y ) &&
+           point.x < ( b.x - a.x ) * ( point.y - a.y ) / ( b.y - a.y ) + a.x ) {
+        inside = !inside;
+      }
+    }
+
+    return inside;
+  };
+
+  auto faceContains = [&]( const glm::dvec3 &direction ) {
+
+    glm::dvec2 point;
+
+    return project( direction, point ) && insideImage( point );
+  };
+
+  // The pole counts when it is in the face's CLOSURE - inside, or on the
+  // boundary. On the boundary the chart cannot place it either (the unwrap's
+  // sawPolePoint hands the face to the dual-hemisphere path), and that path
+  // folds: nist_ftc_06_asme1_ap242-e2 #3188, a lune whose two meridians meet
+  // at both frame poles, came back with 180 spurious edges.
+  auto onBoundary = [&]( const glm::dvec3 &direction ) {
+
+    for ( size_t where = 0; where < count; ++where ) {
+
+      const glm::dvec3 &a = unit[ where ];
+      const glm::dvec3 &b = unit[ ( where + 1 ) % count ];
+
+      glm::dvec3 ab      = b - a;
+      double     length2 = glm::dot( ab, ab );
+      double     t       = length2 > 0 ? std::clamp( glm::dot( direction - a, ab ) / length2, 0.0, 1.0 ) : 0.0;
+
+      if ( glm::length( direction - ( a + t * ab ) ) < 1e-6 ) {
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  auto inClosure = [&]( const glm::dvec3 &direction ) {
+    return onBoundary( direction ) || faceContains( direction );
+  };
+
+  const bool holdsFramePole =
+    inClosure( glm::normalize( vecZ ) ) || inClosure( -glm::normalize( vecZ ) );
+
+  double meanLength = glm::length( meanDirection );
+
+  const bool majorSide =
+    meanLength < 1e-9 * static_cast< double >( count ) ||
+    faceContains( -meanDirection / meanLength );
+
+  if ( !holdsFramePole && !majorSide ) {
+    return false;
+  }
+
+  // Interior points on rings about `side`, one ring every STEP of polar angle
+  // and points along each spaced by about STEP on the sphere: 64 to a full
+  // turn, the density the revolved and unwrapped paths use for their borders. Those within half a step of the
+  // boundary are skipped so no sliver forms against it.
+  constexpr double STEP = kTwoPi / 64.0;
+
+  double farthestPolar = 0.0;
+
+  for ( const glm::dvec3 &direction : unit ) {
+    farthestPolar = std::max(
+      farthestPolar, std::acos( std::clamp( glm::dot( direction, side ), -1.0, 1.0 ) ) );
+  }
+
+  auto clearOfBoundary = [&]( const glm::dvec3 &direction ) {
+
+    for ( size_t where = 0; where < count; ++where ) {
+
+      const glm::dvec3 &a = unit[ where ];
+      const glm::dvec3 &b = unit[ ( where + 1 ) % count ];
+
+      glm::dvec3 ab       = b - a;
+      double     length2  = glm::dot( ab, ab );
+      double     t        = length2 > 0 ? std::clamp( glm::dot( direction - a, ab ) / length2, 0.0, 1.0 ) : 0.0;
+
+      if ( glm::length( direction - ( a + t * ab ) ) < 0.5 * STEP ) {
+        return false;
+      }
+    }
+
+    return true;
+  };
+
+  std::vector< glm::dvec2 > interior;
+
+  auto offer = [&]( const glm::dvec3 &direction ) {
+
+    glm::dvec2 point;
+
+    if ( project( direction, point ) && insideImage( point ) && clearOfBoundary( direction ) ) {
+      interior.push_back( point );
+    }
+  };
+
+  offer( side );
+
+  for ( int ring = 1; ring * STEP < farthestPolar; ++ring ) {
+
+    double polar  = ring * STEP;
+    int    around = std::max( 3, static_cast< int >( std::ceil( kTwoPi * std::sin( polar ) / STEP ) ) );
+    double offset = ( ring % 2 ) * 0.5;
+
+    for ( int step = 0; step < around; ++step ) {
+
+      double azimuth = ( step + offset ) * kTwoPi / around;
+
+      offer( std::cos( polar ) * side +
+             std::sin( polar ) * ( std::cos( azimuth ) * e1 + std::sin( azimuth ) * e2 ) );
+    }
+  }
+
+  std::vector< CDT::V2d< double > > cdtVertices;
+  std::vector< CDT::Edge >          cdtEdges;
+
+  cdtVertices.reserve( count + interior.size() );
+
+  for ( const glm::dvec2 &point : image ) {
+    cdtVertices.emplace_back( point.x, point.y );
+  }
+
+  for ( const glm::dvec2 &point : interior ) {
+    cdtVertices.emplace_back( point.x, point.y );
+  }
+
+  for ( size_t where = 0; where < count; ++where ) {
+    cdtEdges.emplace_back(
+      static_cast< CDT::VertInd >( where ),
+      static_cast< CDT::VertInd >( ( where + 1 ) % count ) );
+  }
+
+  CDT::Triangulation< double > triangulation(
+    CDT::VertexInsertionOrder::Auto,
+    CDT::IntersectingConstraintEdges::NotAllowed, 0 );
+
+  try {
+    conway::AllocTagScope cdtTag( conway::AllocSite::Cdt );
+    triangulation.insertVertices( cdtVertices );
+    triangulation.insertEdges( cdtEdges );
+    triangulation.eraseOuterTriangles();
+  } catch ( ... ) {
+    return false;
+  }
+
+  // NotAllowed never adds a vertex; anything else here is a CDT that did not
+  // take the input as given.
+  if ( triangulation.vertices.size() != cdtVertices.size() ||
+       triangulation.triangles.empty() ) {
+    return false;
+  }
+
+  WingedEdgeMesh< glm::dvec3 > mesh;
+
+  mesh.vertices.reserve( cdtVertices.size() );
+
+  for ( const glm::dvec3 &point : world ) {
+    mesh.vertices.push_back( point );
+  }
+
+  for ( const glm::dvec2 &point : interior ) {
+    mesh.vertices.push_back( cent + radius * unproject( point ) );
+  }
+
+  for ( const CDT::Triangle &triangle : triangulation.triangles ) {
+    mesh.makeTriangle( triangle.vertices[ 0 ], triangle.vertices[ 1 ], triangle.vertices[ 2 ] );
+  }
+
+  tesselate(
+    mesh,
+    [&]( const glm::dvec3 &point ) {
+
+      return glm::normalize( point - cent ) * radius + cent;
+    },
+    static_cast< int32_t >( mesh.triangles.size() * MAX_TRIANGLE_AMPLIFACTION ),
+    relativeDeflectionSquared( mesh, representationExtent ) );
+
+  appendMeshToGeometry(
+    mesh,
+    geometry,
+    surface.sameSense,
+    [&]( const glm::dvec3 &point ) {
+
+      return point - cent;
+    } );
+
+  return true;
+}
+
 inline void TriangulateSphericalSurface(Geometry &geometry,
                                         const std::vector<IfcBound3D> &bounds,
                                         IfcSurface &surface,
@@ -1756,6 +2179,15 @@ inline void TriangulateSphericalSurface(Geometry &geometry,
         return glm::normalize( point - cent );
       } );
 
+    return;
+  }
+
+  // One loop: the side is the loop's to name, not the chart's
+  // (bldrs-ai/conway#735). Declines - appending nothing - wherever the paths
+  // below already produce the face.
+  if ( bounds.size() == 1 &&
+       triangulateSingleLoopSphereBySense(
+         geometry, bounds[ 0 ], surface, cent, radius, vecZ, representationExtent ) ) {
     return;
   }
 
@@ -2493,17 +2925,62 @@ inline void TriangulateToroidalSurface(
           return;
         }
 
+        // ASPECT-TRUE layout (bldrs-ai/conway#736). Each axis is scaled by
+        // its arc length on the surface - theta by the ring radius at the
+        // face's mean phi, phi by the tube radius - and then both by ONE
+        // common factor to keep the extents O(1) for the weld quantum.
+        //
+        // Normalizing each axis to [0, 1] on its own, as this did, stretched
+        // the layout by the face's aspect ratio. Delaunay is only Delaunay in
+        // the metric it is run in, so on a long thin strip it joined points
+        // far apart along the ring: supercap.step #451 (R 8.7, r 0.3, a
+        // strip 315 degrees round the ring and 43 round the tube - about
+        // 200:1) came back with triangles spanning 40 degrees of theta. Their
+        // chords pass inside the ring, deeper than the tube is thick, and the
+        // closest-point refinement below then pulls their midpoints onto the
+        // FAR side of the tube: 351 spurious edges and 2,596.72 mm2 for a face
+        // of about 11.
+        const double meanPhi     = phiCut + 0.5 * ( loP + hiP );
+        const double ringRadius  =
+          std::max( majorRadius + minorRadius * std::cos( meanPhi ), minorRadius );
+        const double thetaLength = ( hiT - loT ) * ringRadius;
+        const double phiLength   = ( hiP - loP ) * minorRadius;
+        const double layoutScale = std::max( thetaLength, phiLength );
+
+        if ( !( layoutScale > 0.0 ) || !std::isfinite( layoutScale ) ) {
+          return;
+        }
+
+        const double thetaExtent = thetaLength / layoutScale;
+        const double phiExtent   = phiLength / layoutScale;
+
         for ( size_t which = 0; which < loops.size(); ++which ) {
           for ( const BoundaryPoint &bp : loops[ which ] ) {
             loops2D[ which ].push_back(
               glm::dvec2(
-                ( normalizeTheta( bp.theta ) - loT ) / ( hiT - loT ),
-                ( normalizePhi( bp.phi ) - loP ) / ( hiP - loP ) ) );
+                thetaExtent * ( normalizeTheta( bp.theta ) - loT ) / ( hiT - loT ),
+                phiExtent * ( normalizePhi( bp.phi ) - loP ) / ( hiP - loP ) ) );
           }
         }
 
-        int gridTheta = gridSteps( hiT - loT, THETA_STEP, MAX_GRID );
-        int gridPhi   = gridSteps( hiP - loP, PHI_STEP, MAX_GRID );
+        // The interior grid is at least as fine as THETA_STEP by PHI_STEP,
+        // and on each axis also at least as fine as one world step - the
+        // finer of those two angular steps' arc lengths - so its cells are
+        // near square on the SURFACE. THETA_STEP by PHI_STEP alone is 12:1 on
+        // a tube a twenty-fifth of its ring (nist_ctc_05 #584), and Delaunay
+        // on cells that shape still reaches across rows.
+        const double worldStep = std::min( ringRadius * THETA_STEP, minorRadius * PHI_STEP );
+
+        int gridTheta = std::clamp(
+          std::max(
+            gridSteps( hiT - loT, THETA_STEP, MAX_GRID ),
+            static_cast< int >( std::ceil( thetaLength / worldStep ) ) ),
+          1, MAX_GRID );
+        int gridPhi   = std::clamp(
+          std::max(
+            gridSteps( hiP - loP, PHI_STEP, MAX_GRID ),
+            static_cast< int >( std::ceil( phiLength / worldStep ) ) ),
+          1, MAX_GRID );
 
         for ( int i = 1; i < gridTheta; ++i ) {
           for ( int j = 1; j < gridPhi; ++j ) {
@@ -2515,8 +2992,8 @@ inline void TriangulateToroidalSurface(
 
             steinerPoints.emplace_back(
               glm::dvec2(
-                i / static_cast< double >( gridTheta ),
-                j / static_cast< double >( gridPhi ) ),
+                thetaExtent * i / static_cast< double >( gridTheta ),
+                phiExtent * j / static_cast< double >( gridPhi ) ),
               torusPoint(
                 thetaCut + thetaCutNormalized, phiCut + phiCutNormalized ) );
           }
