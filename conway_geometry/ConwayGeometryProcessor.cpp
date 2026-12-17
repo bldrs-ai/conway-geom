@@ -230,11 +230,9 @@ namespace {
   CSG csg;
 
   // How much a cutter grows, about its bounds' centre, on the retry below.
-  // Large enough to clear the noise exporters leave between an opening and
-  // a hole its host already has (web-ifc's wall-openings fixtures: ~1e-8 of
-  // the opening's size), small enough to be invisible (half a micron on a
-  // metre-wide opening).
-  constexpr double CUTTER_RETRY_SCALE = 1.0 + 1e-6;
+  // cutter_batching pads its disjointness test by this growth, so batch
+  // pieces grown one by one still cannot meet.
+  constexpr double CUTTER_RETRY_SCALE = 1.0 + cutter_batching::RETRY_GROWTH;
 
   /**
    * Six times the signed volume a triangle mesh encloses, about its bounds'
@@ -560,13 +558,18 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
 
   Geometry finalResult;
 
-  // Several cutters of a difference: group the solid ones into batches of
+  // Several cutters of a difference: group the closed ones into batches of
   // mutually disjoint cutters, one mesh and one kernel pass per batch
   // (operations/cutter_batching.h, conway#800). Half-spaces are left as they
   // are, one pass each, because the loop below sizes each one to the result
-  // it cuts. A difference does not depend on its cutters' order, so the
-  // half-spaces going first changes nothing but the pass order. The pieces
-  // are left unwelded here, so runCsg's retry can grow each one alone.
+  // it cuts. Open cutters take a pass each too: the kernel classifies by the
+  // summed generalized winding number of the cutter mesh, and an open
+  // shell's winding number reaches far outside its bounds, so two open
+  // shells with disjoint bounds can together enclose a host neither one
+  // touches (two opposed sheets either side of it), where one at a time
+  // they cut nothing. A difference does not depend on its cutters' order,
+  // so these going first changes nothing but the pass order. The pieces are
+  // left unwelded here, so runCsg's retry can grow each one alone.
   std::vector< Geometry > batchedSeconds;
   std::vector< std::vector< const Geometry* > > batchPieces;
 
@@ -579,17 +582,18 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
 
     for ( Geometry& secondGeom : secondGeoms ) {
 
-      if ( secondGeom.halfSpace ) {
+      if ( secondGeom.IsEmpty() && !secondGeom.halfSpace ) {
+
+        Logger::logWarning("bool aborted due to empty second operand");
+        continue;
+      }
+
+      if ( secondGeom.halfSpace ||
+           !measureMeshClosure( secondGeom.vertices, secondGeom.triangles ).closed() ) {
 
         batchedSeconds.push_back( secondGeom );
         batchedSeconds.back().bvh.reset();
         batchPieces.emplace_back();
-        continue;
-      }
-
-      if ( secondGeom.IsEmpty() ) {
-
-        Logger::logWarning("bool aborted due to empty second operand");
         continue;
       }
 

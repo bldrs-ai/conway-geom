@@ -17,6 +17,7 @@ using conway::geometry::overlaps;
 using conway::geometry::cutter_batching::group;
 using conway::geometry::cutter_batching::padded;
 using conway::geometry::cutter_batching::PAD_ABSOLUTE;
+using conway::geometry::cutter_batching::RETRY_GROWTH;
 
 namespace {
 
@@ -174,6 +175,28 @@ int main() {
 
     check( "relative pad separates large cutters near each other",
       group( { a, b } ).size() == 2 );
+  }
+
+  // Two cutters a batch shares must stay apart when runCsg's retry grows
+  // each about its own centre (each side by RETRY_GROWTH / 2 of its
+  // extent). 100-unit cutters 30 microns apart overlap once grown, so they
+  // must not share a batch; 300 microns apart they stay clear and may.
+  {
+    const auto grown = []( const box3& source ) {
+      const glm::dvec3 half = source.interval() * ( RETRY_GROWTH / 2 );
+      return box( source.min - half, source.max + half );
+    };
+
+    box3 a = box( glm::dvec3( 0, 0, 0 ), glm::dvec3( 100, 100, 100 ) );
+    box3 near = box( glm::dvec3( 100 + 3e-5, 0, 0 ), glm::dvec3( 200 + 3e-5, 100, 100 ) );
+    box3 far = box( glm::dvec3( 100 + 3e-4, 0, 0 ), glm::dvec3( 200 + 3e-4, 100, 100 ) );
+
+    check( "retry: the near pair would overlap once grown",
+      overlaps( grown( a ), grown( near ) ) );
+    check( "retry: cutters that would meet once grown go apart",
+      group( { a, near } ).size() == 2 );
+    check( "retry: the far pair stays clear once grown",
+      !overlaps( grown( a ), grown( far ) ) && group( { a, far } ).size() == 1 );
   }
 
   check( "empty input gives no batches", group( {} ).empty() );

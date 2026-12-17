@@ -19,13 +19,26 @@
  *
  * What "disjoint" means
  * ---------------------
- * Each box is padded before the test, by the larger of PAD_RELATIVE of its
- * extent and PAD_ABSOLUTE, so two cutters that touch, or nearly touch, never
- * share a batch. The pad is far above both the weld tolerance (2^-23) and
- * the subtract outset (2 x 2^-23) Cleanup applies, so welding a batch merges
- * no vertex of one shell into another, and the outset cannot make two shells
- * meet. Overlapping or touching cutters still go in different batches, and
- * so still take passes of their own.
+ * Each box is padded before the test, on every side, by PAD_RELATIVE of its
+ * extent plus PAD_ABSOLUTE, so two cutters that touch, or nearly touch,
+ * never share a batch. The pad has to cover everything that can move a
+ * piece's surface after grouping:
+ *
+ * - runCsg's open-result retry grows each piece about its own centre by
+ *   RETRY_GROWTH of its extent, so each side moves out by half that.
+ *   PAD_RELATIVE is twice that, so a grown piece stays inside its padded
+ *   box and grown pieces of one batch still cannot meet.
+ * - Cleanup's weld tolerance (2^-23) and subtract outset (2 x 2^-23) are
+ *   absolute, and PAD_ABSOLUTE is far above both, so welding a batch merges
+ *   no vertex of one shell into another, and the outset cannot make two
+ *   shells meet.
+ *
+ * Overlapping or touching cutters still go in different batches, and so
+ * still take passes of their own.
+ *
+ * Only closed cutters are batched (the caller's job): an open shell's
+ * winding number reaches outside its bounds, so disjoint bounds do not make
+ * two open shells' mesh their union.
  *
  * The grouping is greedy, first fit, in the cutters' own order, so the same
  * input always gives the same batches.
@@ -48,10 +61,20 @@
 
 namespace conway::geometry::cutter_batching {
 
-  // Pad as a fraction of the box's extent, for cutters far from the origin
-  // or very large, where the absolute pad would be below a coordinate's
-  // precision.
-  constexpr double PAD_RELATIVE = 1e-7;
+  // How much runCsg's open-result retry grows a cutter (each batch piece on
+  // its own) about its bounds' centre, as a fraction of its extent. Large
+  // enough to clear the noise exporters leave between an opening and a hole
+  // its host already has (web-ifc's wall-openings fixtures: ~1e-8 of the
+  // opening's size), small enough to be invisible (half a micron each side
+  // on a metre-wide opening).
+  constexpr double RETRY_GROWTH = 1e-6;
+
+  // Pad as a fraction of the box's extent, per side. It must be at least the
+  // retry's per-side growth, RETRY_GROWTH / 2, so a grown piece stays within
+  // its padded box; twice that leaves room for rounding.
+  constexpr double PAD_RELATIVE = RETRY_GROWTH;
+
+  static_assert( PAD_RELATIVE >= RETRY_GROWTH / 2 );
 
   // Pad in model units (metres for most IFC), 10 microns: well above the
   // 2^-22 (~2.4e-7) subtract outset, well below any gap an exporter means.
@@ -148,7 +171,7 @@ namespace conway::geometry::cutter_batching {
   inline box3 padded( const box3& box ) {
 
     const glm::dvec3 pad =
-      glm::max( box.interval() * PAD_RELATIVE, glm::dvec3( PAD_ABSOLUTE ) );
+      ( box.interval() * PAD_RELATIVE ) + glm::dvec3( PAD_ABSOLUTE );
 
     box3 result = box;
 
