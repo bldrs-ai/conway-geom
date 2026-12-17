@@ -113,6 +113,24 @@ int main() {
     check( "result is closed", closed( result ) );
     check( "volume is the slab less both sections",
       std::abs( volume( result ) - ( 100.0 - 2.0 - 2.0 ) ) < 1e-9 );
+
+    // All or none (conway#800): the same set, three of which do not
+    // qualify, cuts nothing and takes nothing.
+    Mesh untouched;
+
+    check( "requireAll refuses a partial set",
+      !cutThroughOpenings( slab, openings, untouched, taken, true ) );
+    check( "requireAll takes nothing from a partial set",
+      taken == std::vector< bool >( 5, false ) );
+
+    // And the two that qualify, alone, are cut as before.
+    const std::vector< Mesh > clean = { openings[ 0 ], openings[ 1 ] };
+
+    check( "requireAll cuts a set that all qualifies",
+      cutThroughOpenings( slab, clean, untouched, taken, true ) &&
+      taken == std::vector< bool >( { true, true } ) );
+    check( "requireAll result's volume",
+      std::abs( volume( untouched ) - ( 100.0 - 2.0 - 2.0 ) ) < 1e-9 );
   }
 
   {

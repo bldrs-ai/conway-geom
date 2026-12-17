@@ -566,6 +566,66 @@ export class ConwayGeometry {
   }
 
   /**
+   * Turn batching of disjoint cutters on or off (conway-geom
+   * operations/cutter_batching.h). On by default: a difference with several
+   * cutters groups those whose padded bounds are mutually disjoint into one
+   * mesh and one kernel pass. Off gives every cutter its own pass, as before.
+   * No-op on an older wasm.
+   *
+   * @param enabled Whether disjoint cutters are batched.
+   */
+  setCutterBatching(enabled: boolean): void {
+    if (typeof this.wasmModule.setCutterBatching === 'function') {
+      this.wasmModule.setCutterBatching(enabled)
+    }
+  }
+
+  /**
+   * How many differences were batched, how many cutters went into them, how
+   * many kernel passes those cutters took, and how many batched passes were
+   * refused and redone one cutter at a time, since the last call, then reset.
+   *
+   * @return {{subtractions: number, cutters: number, passes: number, fallbacks: number} | undefined}
+   * The counts, or undefined on an older wasm.
+   */
+  takeCutterBatchingCounts():
+    { subtractions: number, cutters: number, passes: number, fallbacks: number } | undefined {
+    if (typeof this.wasmModule.takeCutterBatchingCounts !== 'function') {
+      return undefined
+    }
+
+    const counts = this.wasmModule.takeCutterBatchingCounts()
+    const result = {
+      subtractions: counts.get(0) as number,
+      cutters: counts.get(1) as number,
+      passes: counts.get(2) as number,
+      // Absent from a wasm built before the fallback was counted.
+      fallbacks: counts.size() > 3 ? counts.get(3) as number : 0,
+    }
+
+    counts.delete()
+
+    return result
+  }
+
+  /**
+   * Is this geometry's canonical mesh closed (every edge shared by exactly
+   * two triangles, conway-geom operations/mesh_closure.h)? Throws for a
+   * geometry whose topology was released.
+   *
+   * @param geometry The geometry to measure.
+   * @return {boolean | undefined} Whether it is closed, or undefined on an
+   * older wasm.
+   */
+  isClosedMesh(geometry: GeometryObject): boolean | undefined {
+    if (typeof this.wasmModule.isClosedMesh !== 'function') {
+      return undefined
+    }
+
+    return this.wasmModule.isClosedMesh(geometry) as boolean
+  }
+
+  /**
    * Turn the Manifold boolean experiment on or off (conway-geom
    * operations/manifold_boolean.h). Off by default. When on, a boolean
    * whose operands Manifold accepts is computed by Manifold; the rest still

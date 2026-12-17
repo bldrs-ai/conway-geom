@@ -11,6 +11,8 @@
 #include "utilities/buffer_parse.h"
 #include "structures/parse_buffer.h"
 #include "conway_geometry/ConwayGeometryProcessor.h"
+#include "conway_geometry/operations/cutter_batching.h"
+#include "conway_geometry/operations/mesh_closure.h"
 #include "conway_geometry/operations/manifold_boolean.h"
 #include "conway_geometry/structures/alloc_telemetry.h"
 #include "conway_geometry/structures/tile_pool_api.h"
@@ -452,6 +454,27 @@ void SetPrismOpeningFastPathBinding(bool enabled) {
 std::vector<uint32_t> TakePrismOpeningCountsBinding() {
   const auto counts = conway::geometry::prism_openings::takeCounts();
   return { counts.first, counts.second };
+}
+
+// Kill switch for batching disjoint cutters into one kernel pass
+// (conway_geometry/operations/cutter_batching.h); on by default.
+void SetCutterBatchingBinding(bool enabled) {
+  conway::geometry::cutter_batching::setEnabled(enabled);
+}
+
+// [subtractions batched, cutters in them, kernel passes they took, batched
+// passes redone one cutter at a time], then reset.
+std::vector<uint32_t> TakeCutterBatchingCountsBinding() {
+  return conway::geometry::cutter_batching::takeCounts();
+}
+
+// Whether a geometry's canonical mesh is closed: every edge shared by
+// exactly two triangles (operations/mesh_closure.h, exact-position weld).
+// conway's chain flattening (conway#800) uses it to tell the open cutters,
+// which the kernel can take minutes over, from the closed ones it batches.
+bool IsClosedMeshBinding(const conway::geometry::Geometry& geometry) {
+  geometry.RequireTopology("isClosedMesh");
+  return conway::geometry::measureMeshClosure(geometry.vertices, geometry.triangles).closed();
 }
 
 // The Manifold boolean experiment (operations/manifold_boolean.h); off by
@@ -2279,6 +2302,9 @@ EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("resetBooleanDiagnostics", &ResetBooleanDiagnosticsBinding);
   emscripten::function("setPrismOpeningFastPath", &SetPrismOpeningFastPathBinding);
   emscripten::function("takePrismOpeningCounts", &TakePrismOpeningCountsBinding);
+  emscripten::function("setCutterBatching", &SetCutterBatchingBinding);
+  emscripten::function("isClosedMesh", &IsClosedMeshBinding);
+  emscripten::function("takeCutterBatchingCounts", &TakeCutterBatchingCountsBinding);
   emscripten::function("setManifoldBooleans", &SetManifoldBooleansBinding);
   emscripten::function("takeManifoldBooleanCounts", &TakeManifoldBooleanCountsBinding);
   emscripten::function("getRectangleProfileCurve", &GetRectangleProfileCurve);
