@@ -239,6 +239,32 @@ inline std::pair< double, double > largestCircularGap( std::vector< double > &an
  * constraints, which is what makes NotAllowed safe), then CDT'd with exact
  * hole nesting.
  *
+ * `thetaLength` and `phiLength`, when both are positive, are the surface
+ * length of one radian of theta and of the whole phi range (bldrs-ai/conway#736),
+ * and they cap how far the RECTANGLE layout may stretch phi. Theta spans
+ * [0, 1] either way. Phi spans [0, 1] only when the face is at least as long
+ * along phi as it is round theta; a face wider round theta than it is long
+ * is laid out aspect-true instead. Left at zero, phi always spans [0, 1], as
+ * before. The annulus layout is unchanged either way.
+ *
+ * The rule is "never stretch the straight axis". Phi is a straight generator
+ * on the cylinder and the cone, so a long, thin triangle along it costs
+ * nothing, while one along theta is a chord through the surface:
+ *
+ * - Stretching phi is what went wrong on nist_ctc_02_rc's cylinder #13422, a
+ *   crescent about 157 mm round and at most 5 mm tall. Squared up to [0, 1]
+ *   both ways, Delaunay drew chords through the cylinder 190 degrees apart,
+ *   and the caller's radial refinement projected their midpoints onto the
+ *   side of the cylinder the face does not cover: 6,998.86 mm2 for a face
+ *   of 443.82.
+ * - Compressing phi is right for a long, thin face, such as a quarter-round
+ *   fillet run along an edge (nist_ctc_05_rd #4741, radius 0.25 in and 3.5 in
+ *   long). Its CDT is then a ladder of rungs at one theta each, which
+ *   refinement leaves alone. Laid out aspect-true, Delaunay fans each end's
+ *   arc across the face. Refinement then splits those diagonals onto the
+ *   surface and pleats it like a Schwarz lantern: 894.14 mm2 against OCCT's
+ *   889.56.
+ *
  * @return true with `mesh` holding the trimmed triangulation (world
  * positions, unrefined) on success; false on any degeneracy - the caller
  * falls back to its previous behavior, so a dirty boundary can never make
@@ -248,7 +274,9 @@ inline bool triangulateUnwrappedLoops(
     const std::vector< std::vector< BoundaryPoint > > &loops,
     WingedEdgeMesh< glm::dvec3 > &mesh,
     const char *label,
-    size_t *closedLoopsReachingCdt = nullptr ) {
+    size_t *closedLoopsReachingCdt = nullptr,
+    double thetaLength = 0.0,
+    double phiLength = 0.0 ) {
 
   if ( loops.empty() ) {
     return false;
@@ -358,6 +386,18 @@ inline bool triangulateUnwrappedLoops(
 
         double span = std::max( hiTheta - loTheta, 1e-12 );
 
+        // Theta spans [0, 1]. Phi spans [0, 1] too, unless the caller gave
+        // the surface's lengths and that would stretch phi past its true
+        // length - see `thetaLength` above.
+        double thetaScale = 1.0 / span;
+        double phiScale   = 1.0;
+
+        if ( thetaLength > 0.0 && phiLength > 0.0 &&
+             std::isfinite( thetaLength ) && std::isfinite( phiLength ) ) {
+
+          phiScale = std::min( 1.0, phiLength / ( span * thetaLength ) );
+        }
+
         for ( size_t which = 0; which < loops.size(); ++which ) {
 
           std::vector< glm::dvec2 > loop2D;
@@ -366,8 +406,8 @@ inline bool triangulateUnwrappedLoops(
 
           for ( size_t where = 0; where < loops[ which ].size(); ++where ) {
             loop2D.emplace_back(
-              ( normalized[ which ][ where ] - loTheta ) / span,
-              loops[ which ][ where ].phi );
+              ( normalized[ which ][ where ] - loTheta ) * thetaScale,
+              loops[ which ][ where ].phi * phiScale );
           }
 
           loops2D.push_back( std::move( loop2D ) );
@@ -3443,7 +3483,13 @@ inline void TriangulateConicalSurface(
 
       WingedEdgeMesh< glm::dvec3 > mesh;
 
-      if ( triangulateUnwrappedLoops( loops, mesh, "cone" ) ) {
+      // Aspect-true, as on the cylinder: one radian is about the boundary's
+      // mean radius round the cone, and phi's [0, 1] is the slant length of
+      // the axial span along it. See triangulateUnwrappedLoops.
+      const double slantLength = spanT * std::sqrt( 1.0 + slope * slope );
+
+      if ( triangulateUnwrappedLoops(
+             loops, mesh, "cone", nullptr, meanR, slantLength ) ) {
 
         tesselate(
           mesh,
@@ -3858,7 +3904,10 @@ inline void TriangulateCylindricalSurface(Geometry &geometry,
 
       WingedEdgeMesh< glm::dvec3 > unwrapMesh;
 
-      if ( triangulateUnwrappedLoops( loops, unwrapMesh, "cylinder" ) ) {
+      // Aspect-true: one radian is `radius` round the cylinder and phi's
+      // [0, 1] is `spanT` along it. See triangulateUnwrappedLoops.
+      if ( triangulateUnwrappedLoops(
+             loops, unwrapMesh, "cylinder", nullptr, radius, spanT ) ) {
 
         tesselate(
           unwrapMesh,
@@ -6097,10 +6146,10 @@ inline bool tryFullCoverageSeamGrid(
   //
   // Rejecting is cheap and cannot regress anything. The caller ear-clips,
   // which is exactly what every one of these faces got before this function
-  // existed. Measured across the STEP corpus reachable here - Orbiter,
-  // Right_Hand, nist_ctc_01/02, create-a-tube, supercap, driver board - there
-  // is not one surface closed in v at all, with or without u, so this costs
-  // nothing today and is a guard against a file that has one.
+  // existed. The corpus does have a surface closed in v only -
+  // nist_ctc_02_asme1_ap203's B_SPLINE_SURFACE #506 - but its faces have two
+  // bounds, and TriangulateBspline hands such a face on with u and v swapped
+  // (bldrs-ai/conway#736), so any of them that reach here are closed in u.
   if ( !solve.closedU_ || solve.closedV_ ) {
     return false;
   }
@@ -9793,6 +9842,71 @@ inline void TriangulateBspline(Geometry &geometry,
     }
   }
 
+  // A surface closed in V ONLY is handed on with u and v swapped, when the
+  // face has more than one bound (bldrs-ai/conway#736).
+  //
+  // Every path below that reads a closed parameter - triangulatePeriodicUChart,
+  // the chart wrap, the deflection certificate, the seam grid - reads it as u,
+  // and a face whose two bounds each wrap the v closure is the same face as
+  // one whose bounds wrap u: a band round a tube. nist_ctc_02_ap203's
+  // ADVANCED_FACE #1167 and #1169 are that band on a B_SPLINE_SURFACE_WITH_KNOTS
+  // declared (u_closed .F., v_closed .T.), linear in u and cubic round v.
+  // Neither bound is an outer ring with the other inside it in the (u, v)
+  // chart - each runs from one side of the v seam to the other - so earcut
+  // filled the chart with chords across the tube: 42,045 and 136,202 mm2 for
+  // two faces of about 7,980.
+  //
+  // Swapping the parameters is a relabelling: S'(a, b) = S(b, a) is the same
+  // point set, so every 3D point, the bound projections and the shading
+  // normals' directions up to sign are unchanged. Two things do change, and
+  // both are handled here rather than inside the paths:
+  //
+  //   - the chart is mirrored, so a triangle that is counter-clockwise in
+  //     (u, v) is clockwise in (v, u). The UV append orients by exactly that
+  //     test, so the sense it is given is inverted below (`transposed`).
+  //   - S'_a x S'_b = -(S_u x S_v). The shading normal's sign is voted from
+  //     the emitted winding (analyticNormalSign), so it needs nothing.
+  //
+  // Single-bound faces keep the untransposed surface: the seam grid and the
+  // ribbon loft are their paths, and neither is reached through a v closure
+  // today, so swapping them would change faces this does not need to.
+  bool declaredClosedU = surface.BSplineSurface.ClosedU;
+
+  const bool transposed =
+    bounds.size() > 1 &&
+    surface.BSplineSurface.ClosedV &&
+    !surface.BSplineSurface.ClosedU;
+
+  if ( transposed ) {
+
+    tinynurbs::RationalSurface3d swapped;
+
+    swapped.degree_u = srf.degree_v;
+    swapped.degree_v = srf.degree_u;
+    swapped.knots_u  = srf.knots_v;
+    swapped.knots_v  = srf.knots_u;
+
+    std::vector< glm::dvec3 > swappedPoints;
+    std::vector< double >     swappedWeights;
+
+    swappedPoints.reserve( num_u * num_v );
+    swappedWeights.reserve( num_u * num_v );
+
+    for ( size_t column = 0; column < num_v; ++column ) {
+      for ( size_t row = 0; row < num_u; ++row ) {
+
+        swappedPoints.push_back( srf.control_points( row, column ) );
+        swappedWeights.push_back( srf.weights( row, column ) );
+      }
+    }
+
+    swapped.control_points = tinynurbs::array2( num_v, num_u, swappedPoints );
+    swapped.weights        = tinynurbs::array2( num_v, num_u, swappedWeights );
+
+    srf             = std::move( swapped );
+    declaredClosedU = true;
+  }
+
   // If the NURBS surface is valid we continue
   
 
@@ -9983,7 +10097,7 @@ inline void TriangulateBspline(Geometry &geometry,
     const bool builtPeriodicChart =
       bounds.size() > 1 &&
       triangulatePeriodicUChart(
-        mesh, srf, surface.BSplineSurface.ClosedU, uvBoundaryValues,
+        mesh, srf, declaredClosedU, uvBoundaryValues,
         chartTriangles, chartSeamEdges, stripPeriod, stripUMin );
 
     // Refinement and shading evaluate at the mesh's own uv, and the lifted
@@ -10157,10 +10271,12 @@ inline void TriangulateBspline(Geometry &geometry,
     // function of the parameters, not of the position — which is why the
     // callback takes the whole vertex: `.uv` is the only place that survives
     // tessellation.
+    // `transposed` mirrors the chart, and with it every triangle's (u, v)
+    // winding - see where the surface is swapped above.
     appendMeshToGeometry(
       mesh,
       geometry,
-      !surface.sameSense,
+      transposed ? surface.sameSense : !surface.sameSense,
       [&bSplineInverseEvaluation, &wrapChartU]( const ParameterVertex& vertex ) {
 
         return bSplineInverseEvaluation.evaluator.normal(

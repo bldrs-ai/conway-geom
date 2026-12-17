@@ -54,7 +54,8 @@ for source in test/*_test.cpp; do
     test/release_topology_test.cpp | test/mesh_closure_test.cpp | \
     test/prism_openings_test.cpp | test/evaluator_fast_path_test.cpp | \
     test/inverse_jacobian_test.cpp | test/cutter_batching_test.cpp | \
-    test/toroidal_strip_test.cpp ) ;;
+    test/toroidal_strip_test.cpp | test/cylinder_crescent_test.cpp | \
+    test/bspline_closed_v_test.cpp ) ;;
     * ) continue ;;
   esac
 
