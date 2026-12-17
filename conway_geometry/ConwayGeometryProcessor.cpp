@@ -1,4 +1,5 @@
 #include "ConwayGeometryProcessor.h"
+#include "operations/cutter_batching.h"
 #include "operations/manifold_boolean.h"
 
 #include <utility>
@@ -229,11 +230,36 @@ namespace {
   CSG csg;
 
   // How much a cutter grows, about its bounds' centre, on the retry below.
-  // Large enough to clear the noise exporters leave between an opening and
-  // a hole its host already has (web-ifc's wall-openings fixtures: ~1e-8 of
-  // the opening's size), small enough to be invisible (half a micron on a
-  // metre-wide opening).
-  constexpr double CUTTER_RETRY_SCALE = 1.0 + 1e-6;
+  // cutter_batching pads its disjointness test by this growth, so batch
+  // pieces grown one by one still cannot meet.
+  constexpr double CUTTER_RETRY_SCALE = 1.0 + cutter_batching::RETRY_GROWTH;
+
+  /**
+   * Six times the signed volume a triangle mesh encloses, about its bounds'
+   * centre for precision far from the origin. Meaningful for a closed mesh;
+   * for an open one it is still what an open boolean result is judged by
+   * (cutter_batching::acceptPass), only less exact.
+   */
+  double signedVolume6( const Geometry& geometry ) {
+
+    if ( geometry.vertices.empty() ) {
+      return 0;
+    }
+
+    const glm::dvec3 origin = geometry.GetAABB().centre();
+    double volume = 0;
+
+    for ( const Triangle& triangle : geometry.triangles ) {
+
+      const glm::dvec3 p0 = geometry.vertices[ triangle.vertices[ 0 ] ] - origin;
+      const glm::dvec3 p1 = geometry.vertices[ triangle.vertices[ 1 ] ] - origin;
+      const glm::dvec3 p2 = geometry.vertices[ triangle.vertices[ 2 ] ] - origin;
+
+      volume += glm::dot( p0, glm::cross( p1, p2 ) );
+    }
+
+    return volume;
+  }
 
   /**
    * Run one CSG pass; for a difference that comes back open from closed
@@ -249,12 +275,25 @@ namespace {
    * difference (a weld and an edge hash over the result, cheaper than the
    * kernel's own BVH build), and the operand counts and second pass only
    * when the result is open.
+   *
+   * A batched cutter (operations/cutter_batching.h) is several disjoint
+   * shells in one mesh. Grown about the batch's centre, a shell far from it
+   * would move as well as grow (by 1e-6 of its distance, which can exceed
+   * the gap the batch was built with), so for a batch each piece is grown
+   * about its own centre and the pieces are welded again into one cutter.
+   *
+   * @param pieces For a batched cutter, the unwelded pieces it was built
+   * from; null for a single cutter.
+   * @param isSubtractOperand The composition's flag, to weld grown pieces
+   * the way the batch itself was welded.
    */
   void runCsg(
       CSG::Operation operation,
       Geometry& first,
       Geometry& second,
-      Geometry& output ) {
+      Geometry& output,
+      const std::vector< const Geometry* >* pieces = nullptr,
+      bool isSubtractOperand = false ) {
 
     // The Manifold experiment (operations/manifold_boolean.h), off by
     // default: it answers when it accepts both operands, and hands back to
@@ -289,24 +328,47 @@ namespace {
       return;
     }
 
-    Geometry grown = second;
+    auto growAboutCentre = []( std::vector< glm::dvec3 >& vertices ) {
 
-    grown.bvh.reset();
+      glm::dvec3 low( std::numeric_limits< double >::max() );
+      glm::dvec3 high( -std::numeric_limits< double >::max() );
 
-    glm::dvec3 low( std::numeric_limits< double >::max() );
-    glm::dvec3 high( -std::numeric_limits< double >::max() );
+      for ( const glm::dvec3& vertex : vertices ) {
 
-    for ( const glm::dvec3& vertex : grown.vertices ) {
+        low  = glm::min( low, vertex );
+        high = glm::max( high, vertex );
+      }
 
-      low  = glm::min( low, vertex );
-      high = glm::max( high, vertex );
-    }
+      const glm::dvec3 centre = ( low + high ) * 0.5;
 
-    const glm::dvec3 centre = ( low + high ) * 0.5;
+      for ( glm::dvec3& vertex : vertices ) {
 
-    for ( glm::dvec3& vertex : grown.vertices ) {
+        vertex = centre + ( vertex - centre ) * CUTTER_RETRY_SCALE;
+      }
+    };
 
-      vertex = centre + ( vertex - centre ) * CUTTER_RETRY_SCALE;
+    Geometry grown;
+
+    if ( pieces == nullptr ) {
+
+      grown = second;
+      grown.bvh.reset();
+      growAboutCentre( grown.vertices );
+
+    } else {
+
+      for ( const Geometry* piece : *pieces ) {
+
+        Geometry grownPiece = *piece;
+
+        grownPiece.bvh.reset();
+        growAboutCentre( grownPiece.vertices );
+        grown.AppendGeometry( grownPiece );
+      }
+
+      AllocTagScope prepTag( AllocSite::CsgOperandPrep );
+
+      grown.Cleanup( !isSubtractOperand );
     }
 
     Geometry retry;
@@ -377,11 +439,22 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
   //printf( "%s\n", isSubtractOperand ? "sop" : "nop" );
 
   // Openings through a prism host along its own axis are cut in 2D, all at
-  // once (operations/prism_openings.h); whatever does not qualify goes on to
-  // the kernel below, against that result. Each pass takes at least one
-  // opening, so the recursion ends.
+  // once (operations/prism_openings.h), but only when every cutter
+  // qualifies. The kernel is fragile on a host cut that way (conway#800):
+  // left to cut the rest of a 648-cutter chain into one, it was off by up to
+  // 0.5% of the product's volume, where the same cutters through the uncut
+  // host matched an independent reference. So a mix goes to the kernel
+  // whole, where batching (cutter_batching.h) keeps it cheap. A half-space
+  // cutter always needs the kernel, so its presence rules the path out.
+  bool anyHalfSpace = false;
+
+  for ( const Geometry& second : secondGeoms ) {
+
+    anyHalfSpace = anyHalfSpace || second.halfSpace;
+  }
+
   if ( operation == CSG::Operation::SUBTRACTION && firstGeoms.size() == 1 &&
-       !firstGeoms[ 0 ].IsEmpty() && prism_openings::enabled() ) {
+       !anyHalfSpace && !firstGeoms[ 0 ].IsEmpty() && prism_openings::enabled() ) {
 
     prism_openings::Mesh host;
     std::vector< prism_openings::Mesh > cutters;
@@ -418,7 +491,7 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
     std::vector< bool > taken;
 
     if ( !cutters.empty() &&
-         prism_openings::cutThroughOpenings( host, cutters, cut, taken ) ) {
+         prism_openings::cutThroughOpenings( host, cutters, cut, taken, true ) ) {
 
       std::vector< Geometry > cutHost( 1 );
 
@@ -441,9 +514,12 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
 
       std::vector< Geometry > remaining;
 
+      // With every cutter required to qualify, only empty cutters are left,
+      // which the kernel would skip anyway. Kept general in case the rule
+      // above is ever relaxed.
       for ( size_t index = 0; index < secondGeoms.size(); ++index ) {
 
-        if ( keep[ index ] ) {
+        if ( keep[ index ] && !secondGeoms[ index ].IsEmpty() ) {
           remaining.push_back( secondGeoms[ index ] );
         }
       }
@@ -482,6 +558,80 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
 
   Geometry finalResult;
 
+  // Several cutters of a difference: group the closed ones into batches of
+  // mutually disjoint cutters, one mesh and one kernel pass per batch
+  // (operations/cutter_batching.h, conway#800). Half-spaces are left as they
+  // are, one pass each, because the loop below sizes each one to the result
+  // it cuts. Open cutters take a pass each too: the kernel classifies by the
+  // summed generalized winding number of the cutter mesh, and an open
+  // shell's winding number reaches far outside its bounds, so two open
+  // shells with disjoint bounds can together enclose a host neither one
+  // touches (two opposed sheets either side of it), where one at a time
+  // they cut nothing. A difference does not depend on its cutters' order,
+  // so these going first changes nothing but the pass order. The pieces are
+  // left unwelded here, so runCsg's retry can grow each one alone.
+  std::vector< Geometry > batchedSeconds;
+  std::vector< std::vector< const Geometry* > > batchPieces;
+
+  if ( operation == CSG::Operation::SUBTRACTION &&
+       secondGeoms.size() > 1 &&
+       cutter_batching::enabled() ) {
+
+    std::vector< const Geometry* > solids;
+    std::vector< box3 > boxes;
+
+    for ( Geometry& secondGeom : secondGeoms ) {
+
+      if ( secondGeom.IsEmpty() && !secondGeom.halfSpace ) {
+
+        Logger::logWarning("bool aborted due to empty second operand");
+        continue;
+      }
+
+      if ( secondGeom.halfSpace ||
+           !measureMeshClosure( secondGeom.vertices, secondGeom.triangles ).closed() ) {
+
+        batchedSeconds.push_back( secondGeom );
+        batchedSeconds.back().bvh.reset();
+        batchPieces.emplace_back();
+        continue;
+      }
+
+      solids.push_back( &secondGeom );
+      boxes.push_back( secondGeom.GetAABB() );
+    }
+
+    const std::vector< std::vector< size_t > > batches = cutter_batching::group( boxes );
+
+    for ( const std::vector< size_t >& batch : batches ) {
+
+      Geometry& combined = batchedSeconds.emplace_back();
+      std::vector< const Geometry* >& pieces = batchPieces.emplace_back();
+
+      if ( batch.size() == 1 ) {
+
+        // As the fallback below: a copy must not keep a BVH Cleanup()
+        // would leave stale.
+        combined = *solids[ batch[ 0 ] ];
+        combined.bvh.reset();
+        continue;
+      }
+
+      for ( size_t index : batch ) {
+
+        combined.AppendGeometry( *solids[ index ] );
+        pieces.push_back( solids[ index ] );
+      }
+    }
+
+    cutter_batching::record(
+      static_cast< uint32_t >( solids.size() ),
+      static_cast< uint32_t >( batches.size() ) );
+  }
+
+  const bool batched = !batchedSeconds.empty();
+  std::vector< Geometry >& cutters = batched ? batchedSeconds : secondGeoms;
+
   for ( auto &firstGeom : firstGeoms ) {
 
     {
@@ -498,10 +648,11 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
     // parts are unioned (conway-geom#228). Unioned, not appended: second
     // pieces may overlap, and then so do the parts.
     //
-    // Today only RelVoidSubtract passes more than one piece per list, and it
-    // always subtracts; GetBooleanResult passes one of each. The union and
-    // intersection handling of several pieces is here so the function does
-    // what its signature says, not because a caller reaches it yet.
+    // Today several pieces per list come from RelVoidSubtract (a host's
+    // openings) and from GetBooleanResult when conway flattens a chain of
+    // differences (conway#800); both subtract. The union and intersection
+    // handling of several pieces is here so the function does what its
+    // signature says, not because a caller reaches it yet.
     const bool intersecting = operation == CSG::Operation::INTERSECTION;
 
     // A union's second list is folded into the FIRST first-piece only. Run
@@ -542,7 +693,9 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
     Geometry result = firstGeom;
     Geometry intersectionParts;
 
-    for ( auto &secondGeom : secondGeoms ) {
+    for ( size_t cutterIndex = 0; cutterIndex < cutters.size(); ++cutterIndex ) {
+
+      Geometry& secondGeom = cutters[ cutterIndex ];
 
       if ( intersecting ) {
 
@@ -650,7 +803,53 @@ Geometry ConwayGeometryProcessor::ComposeBoolean(
         {
           AllocTagScope kernelTag( AllocSite::CsgKernel );
 
-          runCsg( operation, result, secondGeom, newResult );
+          const std::vector< const Geometry* >* pieces =
+            batched && !batchPieces[ cutterIndex ].empty() ?
+              &batchPieces[ cutterIndex ] : nullptr;
+
+          runCsg( operation, result, secondGeom, newResult, pieces, isSubtractOperand );
+
+          // A batched pass that grew the solid failed; redo its cutters one
+          // at a time, from the same input (cutter_batching::acceptPass).
+          if ( pieces != nullptr &&
+               !cutter_batching::acceptPass(
+                 signedVolume6( result ), signedVolume6( newResult ) ) ) {
+
+            cutter_batching::recordFallback();
+
+            // Copies drop their BVH: Cleanup() re-welds without resetting
+            // it, so a copied tree would index the pre-weld triangles (the
+            // same hazard runCsg's retry resets its grown cutter for).
+            Geometry current = result;
+
+            current.bvh.reset();
+
+            for ( const Geometry* piece : *pieces ) {
+
+              Geometry single = *piece;
+
+              single.bvh.reset();
+
+              {
+                AllocTagScope prepTag( AllocSite::CsgOperandPrep );
+
+                current.Cleanup();
+                single.Cleanup( !isSubtractOperand );
+              }
+
+              if ( current.IsEmpty() ) {
+                break;
+              }
+
+              Geometry next;
+
+              runCsg( operation, current, single, next );
+
+              current = std::move( next );
+            }
+
+            newResult = std::move( current );
+          }
         }
 
         result = std::move( newResult );

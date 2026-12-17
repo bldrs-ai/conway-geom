@@ -457,13 +457,20 @@ namespace conway::geometry::prism_openings {
    * @param result Set to the host with the qualifying openings cut, when any
    * qualify.
    * @param taken Set to one flag per opening: true if it was cut here.
+   * @param requireAll Cut nothing unless every opening qualifies. The mesh
+   * kernel is fragile on this function's output (its caps are fans of long
+   * earcut triangles): on one private model, kernel passes over a host cut
+   * here missed or invented percent-level volume that the same cutters
+   * through the uncut host did not (conway#800). A caller that would send
+   * the leftover openings to the kernel asks for all or none.
    * @return Whether any opening was cut.
    */
   inline bool cutThroughOpenings(
       const Mesh& host,
       const std::vector< Mesh >& openings,
       Mesh& result,
-      std::vector< bool >& taken ) {
+      std::vector< bool >& taken,
+      bool requireAll = false ) {
 
     using namespace detail;
 
@@ -644,6 +651,10 @@ namespace conway::geometry::prism_openings {
     }
 
     const Choice& choice = *best;
+
+    if ( requireAll && choice.openings.size() != openings.size() ) {
+      return false;
+    }
 
     result.vertices = welded.positions;
     result.triangles.clear();
