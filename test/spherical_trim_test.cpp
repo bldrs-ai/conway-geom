@@ -984,6 +984,234 @@ void testShoelaceToleranceIsCalibrated() {
 
 }  // namespace
 
+/**
+ * Area and mean direction of an emitted face, so a test can say WHICH side of
+ * a loop it covers, not only how much.
+ */
+struct Side {
+  double     area = 0.0;
+  glm::dvec3 areaWeightedCentroid = glm::dvec3( 0.0 );
+};
+
+Side measureSide( const Geometry& geometry ) {
+
+  Side side;
+
+  for ( const auto& triangle : geometry.triangles ) {
+
+    const glm::dvec3 a = geometry.vertices[ triangle.vertices[ 0 ] ];
+    const glm::dvec3 b = geometry.vertices[ triangle.vertices[ 1 ] ];
+    const glm::dvec3 c = geometry.vertices[ triangle.vertices[ 2 ] ];
+
+    const double triangleArea = 0.5 * glm::length( glm::cross( b - a, c - a ) );
+
+    side.area                 += triangleArea;
+    side.areaWeightedCentroid += triangleArea * ( a + b + c ) / 3.0;
+  }
+
+  if ( side.area > 0.0 ) {
+    side.areaWeightedCentroid /= side.area;
+  }
+
+  return side;
+}
+
+Side triangulateOneLoop(
+    std::vector< glm::dvec3 > points, bool sameSense ) {
+
+  IfcSurface surface = makeSphere( 1.0 );
+
+  surface.sameSense = sameSense;
+
+  std::vector< IfcBound3D > bounds = {
+    makeBound( std::move( points ), IfcBoundType::OUTERBOUND ) };
+
+  Geometry geometry;
+
+  TriangulateSphericalSurface( geometry, bounds, surface, 0.0 );
+
+  return measureSide( geometry );
+}
+
+/**
+ * bldrs-ai/conway#735: one loop cuts a sphere in two, and the face is the
+ * side on the loop's LEFT seen against the face normal (ISO 10303-42), which
+ * is the outward normal when same_sense is true and the inward one when it is
+ * false. Before the fix the side was the chart's choice: nist_ftc_06_asme1_rd
+ * #304 and #353 (ball ends, the major cap) came out as the minor cap beside
+ * them, and #351 (a hemisphere) came out mirrored.
+ *
+ * A 50-degree cap about the sphere's own placement axis, the ftc_06 layout.
+ * latitudeRing runs counter-clockwise about its axis seen from outside, so:
+ *
+ *   ccw, same_sense .T.  -> left of the loop seen from outside: the cap,
+ *                           2 pi (1 - cos 50) = 2.244
+ *   ccw, same_sense .F.  -> the rest of the sphere, 2 pi (1 + cos 50) = 10.322
+ *   cw,  same_sense .T.  -> the rest
+ *   cw,  same_sense .F.  -> the cap
+ *
+ * The flat tessellation sits inside the sphere, so areas run a little low;
+ * 1% is far tighter than the 4.6x the wrong side is off by.
+ */
+void testSingleLoopTakesTheSideItsDirectionNames() {
+
+  printf( "single loop on a sphere: the face is the side its direction names (#735)\n" );
+
+  const double polar = 50.0 * PI / 180.0;
+  const double cap   = 2.0 * PI * ( 1.0 - std::cos( polar ) );
+  const double rest  = 2.0 * PI * ( 1.0 + std::cos( polar ) );
+  const glm::dvec3 z( 0, 0, 1 );
+
+  struct Case { bool reverse; bool sameSense; double area; double centroidSign; const char* name; };
+
+  const Case cases[] = {
+    { false, true,  cap,  +1.0, "ccw .T. is the cap" },
+    { false, false, rest, -1.0, "ccw .F. is the rest" },
+    { true,  true,  rest, -1.0, "cw .T. is the rest" },
+    { true,  false, cap,  +1.0, "cw .F. is the cap" },
+  };
+
+  for ( const Case& c : cases ) {
+
+    Side side = triangulateOneLoop(
+      latitudeRing( glm::dvec3( 0.0 ), 1.0, z, polar, 96, c.reverse ), c.sameSense );
+
+    char what[ 160 ];
+
+    snprintf( what, sizeof( what ), "%s: area %.4f vs %.4f", c.name, side.area, c.area );
+    check( std::abs( side.area - c.area ) < 0.01 * c.area, what );
+
+    snprintf( what, sizeof( what ), "%s: centroid z %.4f on the %s side",
+              c.name, side.areaWeightedCentroid.z, c.centroidSign > 0 ? "+z" : "-z" );
+    check( side.areaWeightedCentroid.z * c.centroidSign > 0.0, what );
+  }
+}
+
+/**
+ * The great circle (ftc_06 #351): a hemisphere either way, so only the
+ * centroid tells the sides apart - which is exactly what came out mirrored.
+ * Placed off the sphere's axis, so the frame's equator, which the legacy
+ * dual-hemisphere path splits by, has nothing to do with it.
+ */
+void testGreatCircleTakesTheNamedHemisphere() {
+
+  printf( "great circle: the named hemisphere (#735)\n" );
+
+  const glm::dvec3 axis = glm::normalize( glm::dvec3( 1, 0.3, 0.2 ) );
+  const double hemisphere = 2.0 * PI;
+
+  for ( bool reverse : { false, true } ) {
+
+    Side side = triangulateOneLoop(
+      latitudeRing( glm::dvec3( 0.0 ), 1.0, axis, PI / 2.0, 96, reverse ), true );
+
+    const double expectedSign = reverse ? -1.0 : 1.0;
+    const double along        = glm::dot( side.areaWeightedCentroid, axis );
+
+    char what[ 160 ];
+
+    snprintf( what, sizeof( what ), "%s: area %.4f vs %.4f",
+              reverse ? "cw" : "ccw", side.area, hemisphere );
+    check( std::abs( side.area - hemisphere ) < 0.01 * hemisphere, what );
+
+    snprintf( what, sizeof( what ), "%s: centroid %.4f along the loop's axis",
+              reverse ? "cw" : "ccw", along );
+    check( along * expectedSign > 0.4, what );
+  }
+}
+
+/**
+ * A major cap off the frame's axis: no pole of the frame inside it, so only
+ * the major-side test sends it here.
+ */
+void testOffAxisMajorCapIsNotTheMinorOne() {
+
+  printf( "off-axis major cap is not the minor cap beside it (#735)\n" );
+
+  const glm::dvec3 axis  = glm::normalize( glm::dvec3( 1, 0, 0.1 ) );
+  const double     polar = 40.0 * PI / 180.0;
+  const double     rest  = 2.0 * PI * ( 1.0 + std::cos( polar ) );
+
+  Side side = triangulateOneLoop(
+    latitudeRing( glm::dvec3( 0.0 ), 1.0, axis, polar, 96, true ), true );
+
+  char what[ 160 ];
+
+  snprintf( what, sizeof( what ), "area %.4f vs %.4f", side.area, rest );
+  check( std::abs( side.area - rest ) < 0.01 * rest, what );
+}
+
+/**
+ * Right_Hand.step #19359's shape: a 240-degree piece of a band, bounded by two
+ * latitude arcs and two meridians, around a pole of the sphere's own frame -
+ * so the (theta, phi) chart cannot hold it. The band runs about x; the frame
+ * pole +z sits in the middle of the piece. Both directions: one is the piece,
+ * the other everything else.
+ */
+void testBandPieceRoundTheFramePole() {
+
+  printf( "band piece round the frame pole (#735, Right_Hand #19359)\n" );
+
+  const double low  = 70.0 * PI / 180.0;
+  const double high = 110.0 * PI / 180.0;
+  const double from = PI / 2.0 - ( 2.0 * PI / 3.0 );
+  const double to   = PI / 2.0 + ( 2.0 * PI / 3.0 );
+
+  // Polar angle about +x, azimuth from +y towards +z.
+  auto at = []( double polar, double azimuth ) {
+    return glm::dvec3(
+      std::cos( polar ),
+      std::sin( polar ) * std::cos( azimuth ),
+      std::sin( polar ) * std::sin( azimuth ) );
+  };
+
+  constexpr int ARC = 64;
+  constexpr int MERIDIAN = 12;
+
+  std::vector< glm::dvec3 > loop;
+
+  for ( int step = 0; step < ARC; ++step ) {
+    loop.push_back( at( low, from + ( to - from ) * step / ARC ) );
+  }
+  for ( int step = 0; step < MERIDIAN; ++step ) {
+    loop.push_back( at( low + ( high - low ) * step / MERIDIAN, to ) );
+  }
+  for ( int step = 0; step < ARC; ++step ) {
+    loop.push_back( at( high, to - ( to - from ) * step / ARC ) );
+  }
+  for ( int step = 0; step < MERIDIAN; ++step ) {
+    loop.push_back( at( high - ( high - low ) * step / MERIDIAN, from ) );
+  }
+
+  const double piece = 2.0 * PI * ( std::cos( low ) - std::cos( high ) ) * ( 2.0 / 3.0 );
+  const double rest  = 4.0 * PI - piece;
+
+  // Seen from outside at +z this runs clockwise: increasing azimuth about +x
+  // at the low (+x side) ring.
+  std::vector< glm::dvec3 > reversed( loop.rbegin(), loop.rend() );
+
+  Side forward  = triangulateOneLoop( loop, true );
+  Side backward = triangulateOneLoop( reversed, true );
+
+  const bool forwardIsPiece = std::abs( forward.area - piece ) < 0.01 * piece;
+  const bool backwardIsPiece = std::abs( backward.area - piece ) < 0.01 * piece;
+
+  char what[ 200 ];
+
+  snprintf( what, sizeof( what ),
+            "one direction is the piece (%.4f), the other the rest (%.4f): got %.4f and %.4f",
+            piece, rest, forward.area, backward.area );
+  check( forwardIsPiece != backwardIsPiece &&
+         std::abs( ( forwardIsPiece ? backward.area : forward.area ) - rest ) < 0.01 * rest,
+         what );
+
+  const Side& pieceSide = forwardIsPiece ? forward : backward;
+
+  snprintf( what, sizeof( what ), "the piece holds the frame pole: centroid z %.4f",
+            pieceSide.areaWeightedCentroid.z );
+  check( pieceSide.areaWeightedCentroid.z > 0.3, what );
+}
+
 int main() {
 
   testPerpendicularBandSpreadsAreaEvenly();
@@ -997,6 +1225,10 @@ int main() {
   testTwoVertexInnerLoopIsNotTriangulatedAcross();
   testCollinearInnerLoopFallsBackToLegacy();
   testShoelaceToleranceIsCalibrated();
+  testSingleLoopTakesTheSideItsDirectionNames();
+  testGreatCircleTakesTheNamedHemisphere();
+  testOffAxisMajorCapIsNotTheMinorOne();
+  testBandPieceRoundTheFramePole();
 
   if ( failures != 0 ) {
     printf( "\n%d check(s) failed\n", failures );
