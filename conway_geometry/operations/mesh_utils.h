@@ -3733,10 +3733,80 @@ inline void TriangulateConicalSurface(
       indices[ i  + 2 ] );
   }
 
+  // Lift a split point from its PARAMETER, not from the chord midpoint
+  // (bldrs-ai/conway#898). The projection above is axial - uv is (dx, dy) /
+  // maxR - and on one nappe of a cone the projected radius fixes the height,
+  // so `from` alone names the surface point. Lifting the 3D midpoint
+  // instead keeps its dz and only pushes it out radially: a chord between
+  // two points of one rim circle (which earcut makes plenty of, across the
+  // projected disk) stays in the rim's plane however often it is split,
+  // its midpoints slide onto the rim, and the face keeps a flat fan of
+  // slivers in the base plane. Measured on nist_ctc_02_asme1_rc face #10354,
+  // a half cone from its apex: 55.92 mm2 and 182 degenerate triangles
+  // against OCCT's 46.73.
+  //
+  // A near-cylindrical cone (tiny taper) is the one place the parameter
+  // cannot name the height - dz = (r - radius) / taper amplifies any error
+  // in r - and keeps the old lift.
+  const bool liftFromParameter =
+    std::isfinite( sinSemiAngle ) && sinSemiAngle > 1e-3 &&
+    std::isfinite( maxR ) && maxR > 0.0;
+
+  // Which way the cone opens along its axis. `sinSemiAngle` is
+  // tan(|SemiAngle|), the convention the rest of this path keeps, but a
+  // narrowing cone - negative SemiAngle, apex on the +z side - has its
+  // radius FALL with dz, and lifting it with the positive taper reflects
+  // every split point across the placement plane while the boundary stays
+  // put. Read the sign off the boundary itself, which lies on the surface:
+  // whichever taper its samples fit is the cone's. Ties (a boundary all at
+  // one height) go to the positive taper, which is all the old lift ever
+  // used.
+  double liftTaper = sinSemiAngle;
+
+  if ( liftFromParameter ) {
+
+    double residualOpening   = 0.0;
+    double residualNarrowing = 0.0;
+
+    for ( const IfcBound3D& bound : bounds ) {
+      for ( const glm::dvec3& point : bound.curve.points ) {
+
+        const glm::dvec3 delta = point - cent;
+        const double dx = glm::dot( vecX, delta );
+        const double dy = glm::dot( vecY, delta );
+        const double dz = glm::dot( vecZ, delta );
+        const double dd = std::sqrt( dx * dx + dy * dy );
+
+        residualOpening   += std::abs( dd - ( radius + dz * sinSemiAngle ) );
+        residualNarrowing += std::abs( dd - ( radius - dz * sinSemiAngle ) );
+      }
+    }
+
+    if ( residualNarrowing < residualOpening ) {
+      liftTaper = -sinSemiAngle;
+    }
+  }
+
   tesselate(
     mesh,
-    [&]( const glm::dvec3& point, [[maybe_unused]]const glm::dvec2& from ) { 
-      
+    [&]( const glm::dvec3& point, const glm::dvec2& from ) {
+
+      if ( liftFromParameter ) {
+
+        const double projected = glm::length( from );
+        const double r         = projected * maxR;
+        const double dz        = ( r - radius ) / liftTaper;
+
+        // At the apex the direction is undefined and does not matter.
+        const glm::dvec2 direction =
+          projected > 0.0 ? from / projected : glm::dvec2( 0.0, 0.0 );
+
+        return cent +
+          vecX * ( direction.x * r ) +
+          vecY * ( direction.y * r ) +
+          vecZ * dz;
+      }
+
       glm::dvec3 vv = point - cent;
       double     dx = glm::dot( vecX, vv );
       double     dy = glm::dot( vecY, vv );    
