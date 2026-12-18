@@ -15,8 +15,10 @@
  * and a one-point apex loop, 138.71 against 134.15.
  *
  * Split points are now lifted from their parameter: on one nappe the
- * projected radius fixes the height. Pinned, for the half cone and the whole
- * one:
+ * projected radius fixes the height, and the boundary says which way the
+ * cone opens. Pinned, for the half cone and the whole one, each opening along
+ * +z and narrowing along it (negative SemiAngle, where a taper taken from
+ * |SemiAngle| alone reflects every split point across the placement plane):
  *
  *   - the area lies between the pyramid inscribed in the sampled rim (what
  *     the boundary allows) and the exact cone;
@@ -64,11 +66,20 @@ constexpr double RIM_RADIUS  = 5.05;
 constexpr int    RIM_SEGMENTS = 24;
 
 const double TAPER = std::tan( HALF_ANGLE );
-const double APEX_Z = -RADIUS / TAPER;
-const double RIM_Z  = ( RIM_RADIUS - RADIUS ) / TAPER;
+
+/**
+ * +1 for a cone that opens along +z (positive SemiAngle, the STEP
+ * convention), -1 for one that narrows along it (negative SemiAngle, apex on
+ * the +z side), which some exporters write.
+ */
+double opening = 1.0;
+
+/** Radius = RADIUS + opening * TAPER * z. */
+double apexZ() { return -RADIUS / ( opening * TAPER ); }
+double rimZ()  { return ( RIM_RADIUS - RADIUS ) / ( opening * TAPER ); }
 
 glm::dvec3 rimPoint( double angle ) {
-  return { RIM_RADIUS * std::cos( angle ), RIM_RADIUS * std::sin( angle ), RIM_Z };
+  return { RIM_RADIUS * std::cos( angle ), RIM_RADIUS * std::sin( angle ), rimZ() };
 }
 
 IfcSurface cone() {
@@ -81,7 +92,7 @@ IfcSurface cone() {
 
   surface.ConicalSurface.Active    = true;
   surface.ConicalSurface.Radius    = RADIUS;
-  surface.ConicalSurface.SemiAngle = HALF_ANGLE;
+  surface.ConicalSurface.SemiAngle = opening * HALF_ANGLE;
 
   return surface;
 }
@@ -100,7 +111,8 @@ void run( const char* name, const std::vector< IfcBound3D >& bounds, double swee
   conway::geometry::TriangulateConicalSurface(
     geometry, bounds, surface, 2.0 * RIM_RADIUS );
 
-  const glm::dvec3 apex( 0.0, 0.0, APEX_Z );
+  const glm::dvec3 apex( 0.0, 0.0, apexZ() );
+  const double RIM_Z = rimZ();
 
   double area      = 0.0;
   size_t flatInRim = 0;
@@ -141,7 +153,7 @@ void run( const char* name, const std::vector< IfcBound3D >& bounds, double swee
 
   for ( const glm::dvec3& vertex : geometry.vertices ) {
 
-    const double expectedRadius = RADIUS + vertex.z * TAPER;
+    const double expectedRadius = RADIUS + opening * vertex.z * TAPER;
 
     worstOffSurface = std::max(
       worstOffSurface,
@@ -190,7 +202,13 @@ void run( const char* name, const std::vector< IfcBound3D >& bounds, double swee
 
 int main() {
 
-  const glm::dvec3 apex( 0.0, 0.0, APEX_Z );
+  for ( double sense : { 1.0, -1.0 } ) {
+
+  opening = sense;
+
+  const glm::dvec3 apex( 0.0, 0.0, apexZ() );
+  const std::string which =
+    sense > 0.0 ? " (opening along +z)" : " (narrowing along +z, negative SemiAngle)";
 
   // Half a cone, as ctc_02_rc #10354: apex, out along a generator to the
   // rim, round half the rim, back down the opposite generator. Closed by
@@ -209,7 +227,7 @@ int main() {
 
     bound.curve.points.push_back( apex );
 
-    run( "half cone from its apex", { bound }, PI );
+    run( ( "half cone from its apex" + which ).c_str(), { bound }, PI );
   }
 
   // A whole cone, as ctc_04 #1381: the rim, and the apex as a one-point loop.
@@ -229,7 +247,9 @@ int main() {
     apexLoop.orientation = true;
     apexLoop.curve.points.push_back( apex );
 
-    run( "whole cone, rim and apex loop", { rim, apexLoop }, 2.0 * PI );
+    run( ( "whole cone, rim and apex loop" + which ).c_str(), { rim, apexLoop }, 2.0 * PI );
+  }
+
   }
 
   if ( failures != 0 ) {

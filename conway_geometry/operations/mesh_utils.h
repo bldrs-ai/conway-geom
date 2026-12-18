@@ -3752,6 +3752,41 @@ inline void TriangulateConicalSurface(
     std::isfinite( sinSemiAngle ) && sinSemiAngle > 1e-3 &&
     std::isfinite( maxR ) && maxR > 0.0;
 
+  // Which way the cone opens along its axis. `sinSemiAngle` is
+  // tan(|SemiAngle|), the convention the rest of this path keeps, but a
+  // narrowing cone - negative SemiAngle, apex on the +z side - has its
+  // radius FALL with dz, and lifting it with the positive taper reflects
+  // every split point across the placement plane while the boundary stays
+  // put. Read the sign off the boundary itself, which lies on the surface:
+  // whichever taper its samples fit is the cone's. Ties (a boundary all at
+  // one height) go to the positive taper, which is all the old lift ever
+  // used.
+  double liftTaper = sinSemiAngle;
+
+  if ( liftFromParameter ) {
+
+    double residualOpening   = 0.0;
+    double residualNarrowing = 0.0;
+
+    for ( const IfcBound3D& bound : bounds ) {
+      for ( const glm::dvec3& point : bound.curve.points ) {
+
+        const glm::dvec3 delta = point - cent;
+        const double dx = glm::dot( vecX, delta );
+        const double dy = glm::dot( vecY, delta );
+        const double dz = glm::dot( vecZ, delta );
+        const double dd = std::sqrt( dx * dx + dy * dy );
+
+        residualOpening   += std::abs( dd - ( radius + dz * sinSemiAngle ) );
+        residualNarrowing += std::abs( dd - ( radius - dz * sinSemiAngle ) );
+      }
+    }
+
+    if ( residualNarrowing < residualOpening ) {
+      liftTaper = -sinSemiAngle;
+    }
+  }
+
   tesselate(
     mesh,
     [&]( const glm::dvec3& point, const glm::dvec2& from ) {
@@ -3760,7 +3795,7 @@ inline void TriangulateConicalSurface(
 
         const double projected = glm::length( from );
         const double r         = projected * maxR;
-        const double dz        = ( r - radius ) / sinSemiAngle;
+        const double dz        = ( r - radius ) / liftTaper;
 
         // At the apex the direction is undefined and does not matter.
         const glm::dvec2 direction =
