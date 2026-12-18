@@ -3733,10 +3733,45 @@ inline void TriangulateConicalSurface(
       indices[ i  + 2 ] );
   }
 
+  // Lift a split point from its PARAMETER, not from the chord midpoint
+  // (bldrs-ai/conway#898). The projection above is axial - uv is (dx, dy) /
+  // maxR - and on one nappe of a cone the projected radius fixes the height,
+  // so `from` alone names the surface point. Lifting the 3D midpoint
+  // instead keeps its dz and only pushes it out radially: a chord between
+  // two points of one rim circle (which earcut makes plenty of, across the
+  // projected disk) stays in the rim's plane however often it is split,
+  // its midpoints slide onto the rim, and the face keeps a flat fan of
+  // slivers in the base plane. Measured on nist_ctc_02_asme1_rc face #10354,
+  // a half cone from its apex: 55.92 mm2 and 182 degenerate triangles
+  // against OCCT's 46.73.
+  //
+  // A near-cylindrical cone (tiny taper) is the one place the parameter
+  // cannot name the height - dz = (r - radius) / taper amplifies any error
+  // in r - and keeps the old lift.
+  const bool liftFromParameter =
+    std::isfinite( sinSemiAngle ) && sinSemiAngle > 1e-3 &&
+    std::isfinite( maxR ) && maxR > 0.0;
+
   tesselate(
     mesh,
-    [&]( const glm::dvec3& point, [[maybe_unused]]const glm::dvec2& from ) { 
-      
+    [&]( const glm::dvec3& point, const glm::dvec2& from ) {
+
+      if ( liftFromParameter ) {
+
+        const double projected = glm::length( from );
+        const double r         = projected * maxR;
+        const double dz        = ( r - radius ) / sinSemiAngle;
+
+        // At the apex the direction is undefined and does not matter.
+        const glm::dvec2 direction =
+          projected > 0.0 ? from / projected : glm::dvec2( 0.0, 0.0 );
+
+        return cent +
+          vecX * ( direction.x * r ) +
+          vecY * ( direction.y * r ) +
+          vecZ * dz;
+      }
+
       glm::dvec3 vv = point - cent;
       double     dx = glm::dot( vecX, vv );
       double     dy = glm::dot( vecY, vv );    
