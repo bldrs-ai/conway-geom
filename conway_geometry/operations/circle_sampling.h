@@ -64,11 +64,17 @@ inline int sagCappedCirclePoints(
   }
 
   // The widest chord angle whose sag, radius * (1 - cos(angle / 2)), is
-  // still within the cap.
-  const double chordAngle = 2.0 * std::acos( 1.0 - maxSag / radius );
+  // still within the cap. 4 asin(sqrt(s / 2r)) is 2 acos(1 - s / r) written
+  // without the cancellation: once s / r drops below about half machine
+  // epsilon, 1 - s / r rounds to 1 and the acos form returns 0.
+  const double chordAngle =
+    4.0 * std::asin( std::sqrt( maxSag / ( 2.0 * radius ) ) );
 
-  if ( !( chordAngle > 0.0 ) ) {
-    return legacyPoints;
+  // A positive cap so far below the radius that even this underflows asks
+  // for more samples than any arc may have: the ceiling, never the legacy
+  // count - a tighter cap must not give fewer points than a looser one.
+  if ( !std::isfinite( chordAngle ) || !( chordAngle > 0.0 ) ) {
+    return std::max( legacyPoints, MAX_SAG_CAPPED_CIRCLE_POINTS );
   }
 
   // The 1e-9 keeps an exact multiple from rounding up to one chord more.

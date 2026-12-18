@@ -165,6 +165,54 @@ int main() {
            "the ceiling never lowers a legacy count above it" );
   }
 
+  // A cap below half machine epsilon of the radius (Codex, conway-geom#239):
+  // 1 - cap / radius rounds to 1, and the acos form of the chord angle gave
+  // 0 and fell back to the legacy count. It must hit the ceiling.
+  {
+    const int points = sagCappedCirclePoints( 24, 1.0, 2.0 * PI, 1e-17 );
+
+    snprintf( line, sizeof( line ),
+      "a cap below machine epsilon of the radius is clamped: %d points",
+      points );
+    check( points == MAX_SAG_CAPPED_CIRCLE_POINTS, line );
+
+    check( sagCappedCirclePoints( 24, 1.0, 2.0 * PI, 1e-320 ) ==
+             MAX_SAG_CAPPED_CIRCLE_POINTS,
+           "a denormal cap is clamped, not dropped" );
+  }
+
+  // Monotone: a tighter cap never gives fewer points, all the way down to
+  // the ceiling and through the range where 1 - cap / radius rounds to 1.
+  {
+    int inversions = 0;
+    int checked    = 0;
+
+    for ( double radius : { 1e-3, 1.0, 28.5, 1e4 } ) {
+      for ( double sweep : { 0.2, PI, 2.0 * PI } ) {
+
+        int previous = 0;
+
+        for ( double cap = radius * 0.99; cap > 1e-300; cap *= 0.5 ) {
+
+          const int points = sagCappedCirclePoints( 2, radius, sweep, cap );
+
+          ++checked;
+
+          if ( points < previous ) {
+            ++inversions;
+          }
+
+          previous = points;
+        }
+      }
+    }
+
+    snprintf( line, sizeof( line ),
+      "tighter caps never give fewer points: %d inversions in %d steps",
+      inversions, checked );
+    check( inversions == 0, line );
+  }
+
   // nist_ftc_11-like: a 28.5 mm full circle in a representation 285 mm
   // across. The STEP front end caps sag at 3e-4 x extent = 0.0855 mm.
   {
