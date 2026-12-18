@@ -17,6 +17,7 @@
 
 #pragma clang diagnostic pop
 
+#include "operations/circle_sampling.h"
 #include "operations/curve_utils.h"
 #include "operations/geometry_utils.h"
 #include "operations/gltf_stream.h"
@@ -3950,6 +3951,15 @@ conway::geometry::IfcCurve ConwayGeometryProcessor::getAP214Circle(
       static_cast< int >( std::ceil( arcLength / MIN_SAMPLE_CHORD ) ),
       minimumSegments,
       CIRCLE_SEGMENTS_MEDIUM );
+
+  // A STEP edge passes a cap on chord sag scaled to its representation
+  // (bldrs-ai/conway#736); see circle_sampling.h. Densify only: no cap, as
+  // from every IFC caller, leaves `segments` as it is.
+  segments = sagCappedCirclePoints(
+      segments,
+      std::max( std::abs( radius1 ), std::abs( radius2 ) ),
+      lengthRad,
+      parameters.maxSag );
 
   for (int i = startOffset; i < ( segments + endOffset ); i++)
   {
