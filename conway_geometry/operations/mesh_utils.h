@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <ranges>
@@ -9782,6 +9783,277 @@ inline bool triangulatePeriodicUChart(
 }
 
 
+/**
+ * Flip the ear-clipped seed's FINS away (bldrs-ai/conway#899, #900).
+ *
+ * Ear-clipping a B-spline face's trim loops in (u, v) clips an ear at every
+ * convex vertex, and along a stretch of trim curve that is nearly straight
+ * in (u, v) that is three CONSECUTIVE boundary points: a sliver in the
+ * chart. On the surface it need not be one. Where the trim runs across a
+ * direction the surface bends in - a fillet's edge, the rim of a curved
+ * wall - those three points lie on a curve that bows out of the tangent
+ * plane, and the triangle through them stands up off the surface like a
+ * fin. Refinement cannot take it down: the ear's one interior edge is a
+ * chord along the trim, and every midpoint split of it lands back on the
+ * trim curve, so the fin only fans into more fins. Measured, every square
+ * millimetre of the area excess on Right_Hand #18856 (+90.6 mm2 of
+ * 12,515) and TestSetup_UltrasoundTransducerScattering #751 (+28.6 of
+ * 2,487) is tilt of that kind: the mesh projected onto the surface normal
+ * matches OCCT's area to within 1.2 mm2 on both.
+ *
+ * The cure is the one Delaunay applies: flip the chord. For each interior
+ * edge of the seed with a fin on either side, the edge is flipped when the
+ * opposite vertex lies inside the fin's circumcircle in (u, v) - Lawson's
+ * test, which takes the sliver's huge circumcircle to mean "join the middle
+ * point to something off the curve" - and the result is a convex quad's
+ * other diagonal, so the seed stays a triangulation of the same region.
+ * Boundary edges are never flipped. Each flip strictly improves the seed in
+ * Lawson's order, so the loop terminates; it is also capped.
+ *
+ * A fin is a seed triangle whose plane is steep to the surface: the cosine
+ * between its normal and the surface normal at its centroid under
+ * FIN_COSINE. Faces with no fins - nearly all of them - are left exactly as
+ * earcut made them.
+ *
+ * @param indices The seed, three vertex ids per triangle; rewritten in place.
+ * @param uvOf Vertex id to its (u, v).
+ * @param pointOf Vertex id to its position.
+ * @param normalAt (u, v) to the surface normal there (need not be unit; zero
+ * where undefined, which reads as "not a fin").
+ * @param ringSizes The trim loops' sizes, in the flattened order the ids
+ * count in: consecutive ids within a ring, and each ring's last to first,
+ * are boundary edges.
+ * @return The number of edges flipped.
+ */
+template < typename UvOf, typename PointOf, typename NormalAt >
+inline size_t flipSeedFins(
+  std::vector< uint32_t >&     indices,
+  UvOf                         uvOf,
+  PointOf                      pointOf,
+  NormalAt                     normalAt,
+  const std::vector< size_t >& ringSizes ) {
+
+  // Steeper than about 60 degrees to the surface. The fins measured are at
+  // 0.0 - 0.3; a seed triangle merely spanning a curved patch sits well
+  // above this, and is refinement's to fix, not this pass's.
+  constexpr double FIN_COSINE = 0.5;
+
+  const size_t triangleCount = indices.size() / 3;
+
+  if ( triangleCount < 2 ) {
+    return 0;
+  }
+
+  auto edgeKey = []( uint32_t a, uint32_t b ) -> uint64_t {
+    const uint32_t lo = std::min( a, b );
+    const uint32_t hi = std::max( a, b );
+    return ( static_cast< uint64_t >( lo ) << 32 ) | hi;
+  };
+
+  std::unordered_set< uint64_t > boundaryEdges;
+  {
+    uint32_t offset = 0;
+
+    for ( size_t size : ringSizes ) {
+      for ( size_t at = 0; at < size; ++at ) {
+        boundaryEdges.insert( edgeKey(
+          offset + static_cast< uint32_t >( at ),
+          offset + static_cast< uint32_t >( ( at + 1 ) % size ) ) );
+      }
+      offset += static_cast< uint32_t >( size );
+    }
+  }
+
+  auto orient = [ & ]( uint32_t a, uint32_t b, uint32_t c ) {
+    const glm::dvec2 pa = uvOf( a );
+    const glm::dvec2 pb = uvOf( b );
+    const glm::dvec2 pc = uvOf( c );
+    return ( pb.x - pa.x ) * ( pc.y - pa.y ) - ( pb.y - pa.y ) * ( pc.x - pa.x );
+  };
+
+  auto isFin = [ & ]( size_t triangle ) {
+
+    const uint32_t a = indices[ triangle * 3 + 0 ];
+    const uint32_t b = indices[ triangle * 3 + 1 ];
+    const uint32_t c = indices[ triangle * 3 + 2 ];
+
+    const glm::dvec3 cross =
+      glm::cross( pointOf( b ) - pointOf( a ), pointOf( c ) - pointOf( a ) );
+    const double crossLength = glm::length( cross );
+
+    if ( !( crossLength > 0.0 ) ) {
+      return false;
+    }
+
+    const glm::dvec2 centroid = ( uvOf( a ) + uvOf( b ) + uvOf( c ) ) / 3.0;
+    const glm::dvec3 normal   = normalAt( centroid.x, centroid.y );
+    const double normalLength = glm::length( normal );
+
+    if ( !( normalLength > 0.0 ) || !std::isfinite( normalLength ) ) {
+      return false;
+    }
+
+    return std::abs( glm::dot( cross, normal ) ) <
+           FIN_COSINE * crossLength * normalLength;
+  };
+
+  // Is `d` strictly inside the circumcircle of the counter-clockwise (or,
+  // sign-corrected, clockwise) triangle (a, b, c)? Coordinates relative to
+  // `d` keep the determinant well scaled.
+  auto inCircumcircle = [ & ]( uint32_t a, uint32_t b, uint32_t c, uint32_t d ) {
+
+    const glm::dvec2 pd = uvOf( d );
+    const glm::dvec2 pa = uvOf( a ) - pd;
+    const glm::dvec2 pb = uvOf( b ) - pd;
+    const glm::dvec2 pc = uvOf( c ) - pd;
+
+    const double det =
+      ( pa.x * pa.x + pa.y * pa.y ) * ( pb.x * pc.y - pc.x * pb.y ) -
+      ( pb.x * pb.x + pb.y * pb.y ) * ( pa.x * pc.y - pc.x * pa.y ) +
+      ( pc.x * pc.x + pc.y * pc.y ) * ( pa.x * pb.y - pb.x * pa.y );
+
+    return orient( a, b, c ) > 0.0 ? det > 0.0 : det < 0.0;
+  };
+
+  // Interior edge -> the (at most two) triangles on it.
+  std::unordered_map< uint64_t, std::array< int64_t, 2 > > edgeTriangles;
+
+  auto attach = [ & ]( size_t triangle ) {
+    for ( int corner = 0; corner < 3; ++corner ) {
+      const uint64_t key = edgeKey(
+        indices[ triangle * 3 + corner ],
+        indices[ triangle * 3 + ( corner + 1 ) % 3 ] );
+      if ( boundaryEdges.count( key ) != 0 ) {
+        continue;
+      }
+      auto [ it, fresh ] =
+        edgeTriangles.try_emplace( key, std::array< int64_t, 2 >{ -1, -1 } );
+      ( it->second[ 0 ] < 0 ? it->second[ 0 ] : it->second[ 1 ] ) =
+        static_cast< int64_t >( triangle );
+    }
+  };
+
+  auto detach = [ & ]( size_t triangle ) {
+    for ( int corner = 0; corner < 3; ++corner ) {
+      const uint64_t key = edgeKey(
+        indices[ triangle * 3 + corner ],
+        indices[ triangle * 3 + ( corner + 1 ) % 3 ] );
+      auto it = edgeTriangles.find( key );
+      if ( it == edgeTriangles.end() ) {
+        continue;
+      }
+      for ( int64_t& slot : it->second ) {
+        if ( slot == static_cast< int64_t >( triangle ) ) {
+          slot = -1;
+        }
+      }
+    }
+  };
+
+  for ( size_t triangle = 0; triangle < triangleCount; ++triangle ) {
+    attach( triangle );
+  }
+
+  std::vector< size_t > pending;
+
+  for ( size_t triangle = 0; triangle < triangleCount; ++triangle ) {
+    if ( isFin( triangle ) ) {
+      pending.push_back( triangle );
+    }
+  }
+
+  // Each flip is Lawson-improving, so this terminates without the cap; the
+  // cap only bounds the cost on a pathological seed.
+  const size_t maxFlips = 8 * triangleCount;
+  size_t flips = 0;
+
+  while ( !pending.empty() && flips < maxFlips ) {
+
+    const size_t triangle = pending.back();
+    pending.pop_back();
+
+    if ( !isFin( triangle ) ) {
+      continue;
+    }
+
+    for ( int corner = 0; corner < 3; ++corner ) {
+
+      const uint32_t a = indices[ triangle * 3 + corner ];
+      const uint32_t b = indices[ triangle * 3 + ( corner + 1 ) % 3 ];
+      const uint32_t c = indices[ triangle * 3 + ( corner + 2 ) % 3 ];
+
+      auto it = edgeTriangles.find( edgeKey( a, b ) );
+
+      if ( it == edgeTriangles.end() ) {
+        continue;
+      }
+
+      const int64_t other =
+        it->second[ 0 ] == static_cast< int64_t >( triangle ) ?
+          it->second[ 1 ] : it->second[ 0 ];
+
+      if ( other < 0 ) {
+        continue;
+      }
+
+      // The other triangle's vertex off the shared edge.
+      uint32_t x = UINT32_MAX;
+
+      for ( int k = 0; k < 3; ++k ) {
+        const uint32_t candidate = indices[ other * 3 + k ];
+        if ( candidate != a && candidate != b ) {
+          x = candidate;
+        }
+      }
+
+      if ( x == UINT32_MAX || x == c ) {
+        continue;
+      }
+
+      // Only a convex quad has another diagonal: c and x on opposite sides
+      // of ab, a and b on opposite sides of cx.
+      const double sideC = orient( a, b, c );
+      const double sideX = orient( a, b, x );
+      const double sideA = orient( c, x, a );
+      const double sideB = orient( c, x, b );
+
+      if ( !( sideC * sideX < 0.0 ) || !( sideA * sideB < 0.0 ) ) {
+        continue;
+      }
+
+      if ( !inCircumcircle( a, b, c, x ) ) {
+        continue;
+      }
+
+      // (a, b, c) and (b, a, x) become (a, x, c) and (x, b, c), wound as
+      // the originals were.
+      detach( triangle );
+      detach( static_cast< size_t >( other ) );
+
+      indices[ triangle * 3 + 0 ] = a;
+      indices[ triangle * 3 + 1 ] = x;
+      indices[ triangle * 3 + 2 ] = c;
+
+      indices[ other * 3 + 0 ] = x;
+      indices[ other * 3 + 1 ] = b;
+      indices[ other * 3 + 2 ] = c;
+
+      attach( triangle );
+      attach( static_cast< size_t >( other ) );
+
+      ++flips;
+
+      pending.push_back( triangle );
+      pending.push_back( static_cast< size_t >( other ) );
+
+      break;
+    }
+  }
+
+  return flips;
+}
+
+
 inline void TriangulateBspline(Geometry &geometry,
                                const std::vector<IfcBound3D> &bounds,
                                IfcSurface &surface, double scaling,
@@ -10167,6 +10439,27 @@ inline void TriangulateBspline(Geometry &geometry,
         mapbox::earcut<uint32_t>(uvBoundaryValues) :
         std::move( earClippedSeed );
   }
+
+    // Take the ear-clipper's fins down before refinement fans them out
+    // (bldrs-ai/conway#899, #900) - see flipSeedFins.
+    {
+      std::vector< size_t > ringSizes;
+
+      ringSizes.reserve( uvBoundaryValues.size() );
+
+      for ( const auto& ring : uvBoundaryValues ) {
+        ringSizes.push_back( ring.size() );
+      }
+
+      flipSeedFins(
+        indices,
+        [ &mesh ]( uint32_t vertex ) { return mesh.vertices[ vertex ].uv; },
+        [ &mesh ]( uint32_t vertex ) { return mesh.vertices[ vertex ].point; },
+        [ &bSplineInverseEvaluation ]( double u, double v ) {
+          return bSplineInverseEvaluation.evaluator.normal( u, v );
+        },
+        ringSizes );
+    }
 
     for ( size_t i = 0; i < indices.size(); i += 3 ) {
 
