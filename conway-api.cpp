@@ -1786,6 +1786,8 @@ EMSCRIPTEN_BINDINGS(my_module) {
                            ParamsGetIfcCircle::radius2)
       .field("isEdge", &conway::geometry::ConwayGeometryProcessor::
                            ParamsGetIfcCircle::isEdge)
+      .field("maxSag", &conway::geometry::ConwayGeometryProcessor::
+                           ParamsGetIfcCircle::maxSag)
       .field("paramsGetIfcTrimmedCurve",
              &conway::geometry::ConwayGeometryProcessor::ParamsGetIfcCircle::
                  paramsGetIfcTrimmedCurve);

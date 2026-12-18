@@ -865,7 +865,12 @@ export class ConwayGeometry {
    * @return {CurveObject} - Native Curve Object
    */
   getIfcCircle(parameters: ParamsGetIfcCircle): CurveObject {
-    const result = this.wasmModule.getIfcCircle(parameters)
+    // embind's value_object reads every field, and an absent maxSag would
+    // either be refused or reach native as NaN. 0 is the documented "no cap"
+    // (legacy sampling), so callers that predate the field - every IFC
+    // caller - need not know about it.
+    const result = this.wasmModule.getIfcCircle(
+        { ...parameters, maxSag: parameters.maxSag ?? 0 })
     return result
   }
 
@@ -875,7 +880,12 @@ export class ConwayGeometry {
    * @return {CurveObject} - Native Curve Object
    */
   getAP214Circle(parameters: ParamsGetIfcCircle): CurveObject {
-    const result = this.wasmModule.getAP214Circle(parameters)
+    // embind's value_object reads every field, and an absent maxSag would
+    // either be refused or reach native as NaN. 0 is the documented "no cap"
+    // (legacy sampling), so callers that predate the field - every IFC
+    // caller - need not know about it.
+    const result = this.wasmModule.getAP214Circle(
+        { ...parameters, maxSag: parameters.maxSag ?? 0 })
     return result
   }
 

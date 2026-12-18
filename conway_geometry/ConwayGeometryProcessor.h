@@ -734,6 +734,11 @@ class ConwayGeometryProcessor {
     double radius2;
     ParamsGetIfcTrimmedCurve paramsGetIfcTrimmedCurve;
     bool isEdge = false;
+    // Largest chord sag for an AP214 edge circle, in model units
+    // (bldrs-ai/conway#736, operations/circle_sampling.h). Read only by
+    // getAP214Circle; zero - the default, and what every IFC caller passes -
+    // keeps the legacy sampling.
+    double maxSag = 0.0;
   };
 
   struct ParamsGetIfcLine {
