@@ -662,18 +662,171 @@ namespace conway::geometry {
   constexpr double OFF_DIAGONAL_COMPARABLE_SINE = 0.999;
 
   /**
+   * The default for `tesselate`'s edge legalizer: never flip, so refinement
+   * is pure bisection, as it is for every surface but a B-spline.
+   */
+  struct NoEdgeLegalizer {
+
+    static constexpr bool ENABLED = false;
+
+    bool operator()(
+      const WingedEdgeMesh< ParameterVertex >&,
+      uint32_t, uint32_t, uint32_t, uint32_t ) const {
+
+      return false;
+    }
+  };
+
+  /**
+   * An interior edge p - q with the apexes of its two triangles. Which apex
+   * is `left` carries no orientation: refinement does not keep the mesh's
+   * winding consistent (appendMeshToGeometry re-winds every triangle from
+   * its uv orientation at emit), so nothing here may depend on it.
+   */
+  struct InteriorQuad {
+
+    uint32_t p;
+    uint32_t q;
+    uint32_t left;
+    uint32_t right;
+    uint32_t leftTriangle;
+    uint32_t rightTriangle;
+  };
+
+  inline std::optional< InteriorQuad > interiorQuad(
+    const WingedEdgeMesh< ParameterVertex >& mesh,
+    uint32_t p,
+    uint32_t q ) {
+
+    const std::optional< uint32_t > found = mesh.getEdge( p, q );
+
+    if ( !found ) {
+      return std::nullopt;
+    }
+
+    const Edge& edge = mesh.edges[ *found ];
+
+    if ( edge.border() ) {
+      return std::nullopt;
+    }
+
+    const uint32_t left  = mesh.triangles[ edge.triangles[ 0 ] ].otherVertex( edge );
+    const uint32_t right = mesh.triangles[ edge.triangles[ 1 ] ].otherVertex( edge );
+
+    if ( left == right ) {
+      return std::nullopt;
+    }
+
+    return InteriorQuad { p, q, left, right, edge.triangles[ 0 ], edge.triangles[ 1 ] };
+  }
+
+  /**
+   * Whether `quad` can trade its diagonal p - q for left - right and leave
+   * two triangles that are valid in uv and an edge that is not already in
+   * the mesh.
+   *
+   * Valid means the quad is strictly convex AND neither new triangle is a
+   * sliver in uv. The sliver test is not optional. Two cases measured with
+   * a bare sign test in its place:
+   *
+   *   - The vertices a split chain leaves along one seed edge are collinear
+   *     to rounding, and the sign test across them reads noise:
+   *     `Jetenginestep.stp`'s B-spline faces folded in uv - a triangle wound
+   *     against its neighbours, three spurious open edges each, 74 in all.
+   *   - Trim vertices sit within ~1e-8 of a uv border line, so a flip can
+   *     lay a diagonal along the border past one of them: the triangle onto
+   *     it has a sine of ~1e-7, and splitting that diagonal puts a vertex on
+   *     top of the trim vertex in 3D. `nist_ctc_02_asme1_ap242-e2.stp`
+   *     ADVANCED_FACEs #2996, #3021 and #3047 came out with 2-4 zero-area
+   *     triangles each, from none, with an area floor relative to the
+   *     quad's longest side (1e-9) - it is not scale-free per triangle, and
+   *     these passed it.
+   */
+  inline bool canFlip(
+    const WingedEdgeMesh< ParameterVertex >& mesh,
+    const InteriorQuad& quad ) {
+
+    if ( const std::optional< uint32_t > existing =
+           mesh.getEdge( quad.left, quad.right ) ) {
+
+      const Edge& edge = mesh.edges[ *existing ];
+
+      // A dead record (both slots empty) is reused by makeEdge; a live one
+      // would make the new edge non-manifold.
+      if ( edge.triangles[ 0 ] != EMPTY_INDEX ||
+           edge.triangles[ 1 ] != EMPTY_INDEX ) {
+        return false;
+      }
+    }
+
+    const glm::dvec2& p = mesh.vertices[ quad.p ].uv;
+    const glm::dvec2& q = mesh.vertices[ quad.q ].uv;
+    const glm::dvec2& a = mesh.vertices[ quad.left ].uv;
+    const glm::dvec2& b = mesh.vertices[ quad.right ].uv;
+
+    const auto orient = [](
+      const glm::dvec2& x, const glm::dvec2& y, const glm::dvec2& z ) {
+
+      return ( ( y.x - x.x ) * ( z.y - x.y ) ) - ( ( y.y - x.y ) * ( z.x - x.x ) );
+    };
+
+    // Twice the area over the longest side squared - of the order of the
+    // sine of the triangle's smallest angle - so it reads the same at any
+    // chart scale. Charts can be very thin (a strip 2e-4 wide by 0.4 long
+    // on `Jetenginestep.stp`), and the floor sits well under what such a
+    // chart's own triangles read.
+    constexpr double MINIMUM_SINE = 1e-6;
+
+    const auto clearsFloor = [ & ]( const glm::dvec2& x, const glm::dvec2& y, const glm::dvec2& z ) {
+
+      const double longest =
+        std::max( { glm::dot( y - x, y - x ), glm::dot( z - y, z - y ), glm::dot( x - z, x - z ) } );
+
+      return std::abs( orient( x, y, z ) ) > MINIMUM_SINE * longest;
+    };
+
+    return orient( p, q, a ) * orient( p, q, b ) < 0.0 &&
+           orient( a, b, p ) * orient( a, b, q ) < 0.0 &&
+           clearsFloor( a, b, p ) &&
+           clearsFloor( a, b, q );
+  }
+
+  /**
+   * Replace `quad`'s diagonal p - q with left - right.
+   */
+  inline void flip( WingedEdgeMesh< ParameterVertex >& mesh, const InteriorQuad& quad ) {
+
+    uint32_t higher = quad.leftTriangle;
+    uint32_t lower  = quad.rightTriangle;
+
+    // deleteTriangle moves the last triangle into the freed slot, so the
+    // higher index goes first or the lower one could be the one moved.
+    if ( higher < lower ) {
+      std::swap( higher, lower );
+    }
+
+    mesh.deleteTriangle( higher );
+    mesh.deleteTriangle( lower );
+
+    mesh.makeTriangle( quad.left, quad.p, quad.right );
+    mesh.makeTriangle( quad.left, quad.right, quad.q );
+  }
+
+  /**
    * Given a parameterized surface (UV)->(XYZ),
    * this will take a starting mesh with parameterized vertices and tesselate the internal triangles
    */
   template<
     typename SurfacePointFunction,
-    typename DeflectionCertificate = NoDeflectionCertificate >
+    typename DeflectionCertificate = NoDeflectionCertificate,
+    typename EdgeLegalizer = NoEdgeLegalizer >
   inline void tesselate(
     WingedEdgeMesh< ParameterVertex >& mesh,
     SurfacePointFunction surface,
     int32_t maximumTriangles,
     double minimumDeflection,
-    const DeflectionCertificate& certificate = DeflectionCertificate() ) {
+    const DeflectionCertificate& certificate = DeflectionCertificate(),
+    const EdgeLegalizer& legalizer = EdgeLegalizer() ) {
 
     // AFTP: back the subdivision candidate heap with the thread scratch arena
     // too (this runs inside the per-face ScratchArenaScope of the ParameterVertex
@@ -871,6 +1024,86 @@ namespace conway::geometry {
         } );
     };
 
+    // EDGE FLIPS, AND WHY BISECTION NEEDS THEM (conway#899, conway#900).
+    //
+    // Bisection never changes the shape of a triangle it inherits: halving an
+    // edge splits its two triangles into four that keep the same angles at
+    // the old corners. So a seed sliver - a fin of the seed triangulation
+    // spanning a curved patch on a long thin diagonal - survives refinement
+    // as a fan of slivers along the same diagonal, each tilted off the
+    // surface the way the fin was, and a tilted triangle has MORE area than
+    // the patch it stands in for. On `Right_Hand.step` that is conway#900:
+    // ADVANCED_FACE #18856 came out at 12,605.9mm2 against OpenCascade's
+    // 12,515.2 with 8,059 triangles, and most of the tilt sat in triangles
+    // with no boundary vertex at all - the fins had been carried into the
+    // interior. conway#899's two faces on
+    // `TestSetup_UltrasoundTransducerScattering.step` are the same thing,
+    // one from the earcut seed (ADVANCED_FACE #750) and one from the ribbon
+    // loft (#751).
+    //
+    // So where the caller supplies a legalizer, the mesh is allowed to trade
+    // a diagonal for the quad's other one: once over every seed edge before
+    // refinement starts, and around each new vertex after each split (a
+    // Lawson pass, as in a Delaunay insertion). The CRITERION is the
+    // legalizer's - see BsplineTiltLegalizer in mesh_utils.h for why it is
+    // the triangles' tilt off the surface and not the Delaunay circle - and
+    // whether a flip is POSSIBLE is decided here, by canFlip, in uv.
+    //
+    // The pass runs before the seeding sweep below so that the flipped
+    // diagonals are the ones queued.
+    //
+    // Measured on the 109-model kernel comparison against OpenCascade
+    // (T0-T2), with the tilt legalizer: triangles 7,643,948 -> 5,989,945
+    // (-21.6%), geometry time 27.8s -> 25.0s (medians of three interleaved
+    // runs), mean |1 - area ratio| 0.00060 -> 0.00043. Without this seed
+    // pass - flips after splits only - `Jetenginestep.stp` keeps 134
+    // zero-area triangles that it removes.
+    if constexpr ( EdgeLegalizer::ENABLED ) {
+
+      std::vector< std::pair< uint32_t, uint32_t > > pending;
+
+      pending.reserve( mesh.edges.size() );
+
+      for ( const Edge& edge : mesh.edges ) {
+
+        if ( !edge.border() ) {
+          pending.emplace_back( edge.vertices[ 0 ], edge.vertices[ 1 ] );
+        }
+      }
+
+      // Every accepted flip lowers the pair's worst tilt by the legalizer's
+      // margin, so this terminates on its own; the cap is a backstop
+      // against a legalizer that does not guarantee that.
+      size_t flipsLeft = 8 * mesh.edges.size() + 16;
+
+      while ( !pending.empty() && flipsLeft > 0 ) {
+
+        const auto [ p, q ] = pending.back();
+
+        pending.pop_back();
+
+        const std::optional< InteriorQuad > quad = interiorQuad( mesh, p, q );
+
+        if ( !quad ||
+             !canFlip( mesh, *quad ) ||
+             !legalizer( mesh, quad->p, quad->q, quad->left, quad->right ) ) {
+          continue;
+        }
+
+        flip( mesh, *quad );
+        --flipsLeft;
+
+        pending.emplace_back( quad->p, quad->left );
+        pending.emplace_back( quad->left, quad->q );
+        pending.emplace_back( quad->p, quad->right );
+        pending.emplace_back( quad->right, quad->q );
+      }
+    }
+
+    // Vertices below this index are the seed's: the trim loop and whatever
+    // the seed triangulation added. See the spoke ceiling after the split.
+    const size_t seedVertexCount = mesh.vertices.size();
+
     for (
       uint32_t edgeIndex = 0, end = static_cast< uint32_t >( mesh.edges.size() );
       edgeIndex < end;
@@ -935,6 +1168,53 @@ namespace conway::geometry {
       mesh.makeTriangle( newVertex, edge.vertices[ 1 ], otherVertex0 );
       mesh.makeTriangle( newVertex, edge.vertices[ 0 ], otherVertex1 );
       mesh.makeTriangle( otherVertex1, edge.vertices[ 1 ], newVertex );
+
+      // Lawson pass around the new vertex: each edge opposite it may be
+      // traded for a spoke from it.
+      std::vector< uint32_t > spokesTo;
+
+      if constexpr ( EdgeLegalizer::ENABLED ) {
+
+        std::vector< std::pair< uint32_t, uint32_t > > pending = {
+          { otherVertex0, edge.vertices[ 0 ] },
+          { edge.vertices[ 1 ], otherVertex0 },
+          { edge.vertices[ 0 ], otherVertex1 },
+          { otherVertex1, edge.vertices[ 1 ] } };
+
+        constexpr int MAXIMUM_FLIPS_PER_SPLIT = 256;
+
+        int flipsLeft = MAXIMUM_FLIPS_PER_SPLIT;
+
+        while ( !pending.empty() && flipsLeft > 0 ) {
+
+          const auto [ p, q ] = pending.back();
+
+          pending.pop_back();
+
+          std::optional< InteriorQuad > quad = interiorQuad( mesh, p, q );
+
+          if ( quad && quad->right == newVertex ) {
+            std::swap( quad->left, quad->right );
+            std::swap( quad->leftTriangle, quad->rightTriangle );
+          }
+
+          // Only an edge OPPOSITE newVertex: the pass is local to the split.
+          if ( !quad ||
+               quad->left != newVertex ||
+               !canFlip( mesh, *quad ) ||
+               !legalizer( mesh, quad->p, quad->q, quad->left, quad->right ) ) {
+            continue;
+          }
+
+          flip( mesh, *quad );
+          --flipsLeft;
+
+          spokesTo.push_back( quad->right );
+
+          pending.emplace_back( quad->p, quad->right );
+          pending.emplace_back( quad->right, quad->q );
+        }
+      }
 
       // THE TWO OFF-DIAGONALS ARE NEW EDGES, NOT HALVES OF THE ONE JUST SPLIT,
       // SO NOTHING MAKES THEM FINER - AND WHERE THEY RUN ALONG IT THEY CYCLE.
@@ -1044,6 +1324,29 @@ namespace conway::geometry {
         ceilingFor( otherVertex1 ) );
       addCandidate( mesh.getEdge( edge.vertices[ 0 ], newVertex ).value_or( EMPTY_INDEX ) );
       addCandidate( mesh.getEdge( edge.vertices[ 1 ], newVertex ).value_or( EMPTY_INDEX ) );
+
+      // A spoke the Lawson pass made is a new edge like the off-diagonals
+      // above, and a spoke INTO A SEED VERTEX can orbit the same way they
+      // do: splitting it adds a vertex whose own Lawson pass makes another
+      // spoke into the same seed vertex, and so on, converging on the trim
+      // instead of covering the face. Measured on `Jetenginestep.stp` with
+      // the spokes queued unbounded: 1,006 zero-area triangles and 70
+      // spurious open edges, 52 faces worse on one or the other than without
+      // flips at all, and 49 faces further from OpenCascade by 2,381mm2 in
+      // all. Bounded by the parent's key, exactly as ceilingFor bounds an
+      // off-diagonal, all of that is gone. A spoke into a vertex refinement
+      // made is queued unbounded - those cannot pile up against a border,
+      // and bounding them too stops the ultrasound face #750 with edges still
+      // over tolerance: 2,187.6mm2 on 1,938 triangles, against 2,189.8 here
+      // and OpenCascade's 2,191.7.
+      for ( uint32_t spokeTo : spokesTo ) {
+
+        addCandidate(
+          mesh.getEdge( spokeTo, newVertex ).value_or( EMPTY_INDEX ),
+          spokeTo < seedVertexCount
+            ? ceilingFor( spokeTo )
+            : std::numeric_limits< double >::infinity() );
+      }
 
       maximumTriangles -= 2;
     }

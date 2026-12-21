@@ -56,7 +56,7 @@ for source in test/*_test.cpp; do
     test/inverse_jacobian_test.cpp | test/cutter_batching_test.cpp | \
     test/toroidal_strip_test.cpp | test/cylinder_crescent_test.cpp | \
     test/bspline_closed_v_test.cpp | test/circle_sampling_test.cpp | \
-    test/cone_apex_test.cpp ) ;;
+    test/cone_apex_test.cpp | test/bspline_fin_flip_test.cpp ) ;;
     * ) continue ;;
   esac
 
