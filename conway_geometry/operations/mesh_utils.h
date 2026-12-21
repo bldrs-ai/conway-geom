@@ -9852,6 +9852,175 @@ inline bool triangulatePeriodicUChart(
 }
 
 
+/**
+ * The edge legalizer `tesselate` runs on B-spline faces (conway#899,
+ * conway#900): flip a diagonal when that lowers the worst TILT of the pair -
+ * how far a triangle's normal leans off the surface normal at its corners.
+ *
+ * Tilt is the quantity that is wrong. A triangle standing at an angle to the
+ * patch it covers has more area than the patch, which is the excess both
+ * issues measure, and the fins that carry it are exactly the triangles this
+ * flags. A flip that cannot reduce tilt has nothing to fix, so a mesh with
+ * none is left alone.
+ *
+ * Why not the Delaunay criterion in the surface's first fundamental form,
+ * which was tried first: that metric is the surface's LOCAL stretch, and a
+ * Delaunay mesh in it is isotropic - which is wrong on a fillet, where the
+ * right triangles are long strips along the straight direction and short
+ * across the curved one. On `box_r4_g1_var.step` ADVANCED_FACE #468 the
+ * metric flips (with the same spoke bound tesselate uses) tore those strips
+ * into fans onto the corners and the face
+ * went from -0.05mm2 against OpenCascade's 190.31 to -9.07 (-4.8%). The tilt
+ * criterion leaves that face's 64 triangles exactly as they were, because
+ * strips along a ruling are not tilted.
+ *
+ * The normals are cached per vertex: a vertex's normal is a function of its
+ * uv alone and the Lawson passes ask about the same corners repeatedly.
+ */
+struct BsplineTiltLegalizer {
+
+  static constexpr bool ENABLED = true;
+
+  /**
+   * How much a flip must lower the pair's worst tilt, as a fraction of it,
+   * to be taken. Strictly decreasing is what makes the Lawson passes
+   * terminate; the margin keeps them off rounding-level trades.
+   */
+  static constexpr double MARGIN = 0.1;
+
+  const RationalSurfaceEvaluator* evaluator;
+
+  // The periodic chart's wrap, as `wrapChartU` applies it at the call site:
+  // chart u runs past the knot range and is folded back before evaluation.
+  bool   periodicChart = false;
+  double chartUMin     = 0.0;
+  double chartPeriod   = 1.0;
+
+  // Unit cross( Su, Sv ) per vertex. w = 0: not yet computed; w = 1: valid;
+  // w = -1: singular (a pole or collapsed edge), skipped by tilt().
+  mutable std::vector< glm::dvec4 > normals;
+
+  const glm::dvec4& normalOf(
+    const WingedEdgeMesh< ParameterVertex >& mesh, uint32_t vertex ) const {
+
+    if ( normals.size() <= vertex ) {
+      normals.resize(
+        std::max< size_t >( vertex + 1, mesh.vertices.size() ), glm::dvec4( 0.0 ) );
+    }
+
+    glm::dvec4& normal = normals[ vertex ];
+
+    if ( normal.w == 0.0 ) {
+
+      const glm::dvec2& uv = mesh.vertices[ vertex ].uv;
+
+      double u = uv.x;
+
+      if ( periodicChart ) {
+
+        const double offset = std::fmod( u - chartUMin, chartPeriod );
+
+        u = chartUMin + ( offset < 0.0 ? offset + chartPeriod : offset );
+      }
+
+      const auto [ su, sv ] = evaluator->partials( u, uv.y );
+
+      const glm::dvec3 cross  = glm::cross( su, sv );
+      const double     length = glm::length( cross );
+
+      constexpr double SINGULAR_SINE = 1e-9;
+
+      normal =
+        length > 0.0 && length > SINGULAR_SINE * glm::length( su ) * glm::length( sv )
+          ? glm::dvec4( cross / length, 1.0 )
+          : glm::dvec4( 0.0, 0.0, 0.0, -1.0 );
+    }
+
+    return normal;
+  }
+
+  /**
+   * 1 - cos of the largest angle between the triangle's normal, oriented by
+   * its uv winding so it is comparable with cross( Su, Sv ), and the surface
+   * normal at its corners. 2 - the worst possible - for a triangle with no
+   * area in 3D or in uv.
+   */
+  double tilt(
+    const WingedEdgeMesh< ParameterVertex >& mesh,
+    uint32_t a,
+    uint32_t b,
+    uint32_t c ) const {
+
+    const ParameterVertex& va = mesh.vertices[ a ];
+    const ParameterVertex& vb = mesh.vertices[ b ];
+    const ParameterVertex& vc = mesh.vertices[ c ];
+
+    const double uvOrientation =
+      ( ( vb.uv.x - va.uv.x ) * ( vc.uv.y - va.uv.y ) ) -
+      ( ( vb.uv.y - va.uv.y ) * ( vc.uv.x - va.uv.x ) );
+
+    glm::dvec3 triangleNormal = glm::cross( vb.point - va.point, vc.point - va.point );
+
+    const double length = glm::length( triangleNormal );
+
+    const glm::dvec3 ab = vb.point - va.point;
+    const glm::dvec3 bc = vc.point - vb.point;
+    const glm::dvec3 ca = va.point - vc.point;
+
+    const double longest =
+      std::max( { glm::dot( ab, ab ), glm::dot( bc, bc ), glm::dot( ca, ca ) } );
+
+    // A sliver's normal is rounding, not geometry: any tilt it reads is
+    // noise, so it counts as the worst. Same floor as canFlip's in uv.
+    constexpr double MINIMUM_SINE = 1e-6;
+
+    if ( !( length > MINIMUM_SINE * longest ) || uvOrientation == 0.0 ) {
+      return 2.0;
+    }
+
+    triangleNormal *= ( uvOrientation > 0.0 ? 1.0 : -1.0 ) / length;
+
+    double worst = 0.0;
+
+    for ( uint32_t corner : { a, b, c } ) {
+
+      const glm::dvec4& normal = normalOf( mesh, corner );
+
+      if ( normal.w < 0.0 ) {
+        continue;
+      }
+
+      worst = std::max( worst, 1.0 - glm::dot( triangleNormal, glm::dvec3( normal ) ) );
+    }
+
+    return worst;
+  }
+
+  /** Whether to trade diagonal p - q of the quad p, left, q, right for left - right. */
+  bool operator()(
+    const WingedEdgeMesh< ParameterVertex >& mesh,
+    uint32_t p,
+    uint32_t q,
+    uint32_t left,
+    uint32_t right ) const {
+
+    // Where the surface normal is undefined - a pole, a collapsed edge -
+    // tilt has nothing to measure against, and a triangle whose corners all
+    // sit there would read as perfectly flat. Leave such quads to bisection.
+    for ( uint32_t corner : { p, q, left, right } ) {
+
+      if ( normalOf( mesh, corner ).w < 0.0 ) {
+        return false;
+      }
+    }
+
+    const double before = std::max( tilt( mesh, p, q, left ), tilt( mesh, p, q, right ) );
+    const double after  = std::max( tilt( mesh, left, right, p ), tilt( mesh, left, right, q ) );
+
+    return after < ( before * ( 1.0 - MARGIN ) ) - 1e-12;
+  }
+};
+
 inline void TriangulateBspline(Geometry &geometry,
                                const std::vector<IfcBound3D> &bounds,
                                IfcSurface &surface, double scaling,
@@ -10335,7 +10504,9 @@ inline void TriangulateBspline(Geometry &geometry,
       },
       refinementBudget,
       faceDeflection2,
-      faceCertificate );
+      faceCertificate,
+      BsplineTiltLegalizer {
+        &bSplineInverseEvaluation.evaluator, builtPeriodicChart, stripUMin, stripPeriod } );
 
     // Analytic shading normals (bldrs-ai/conway#667). A B-spline's normal is a
     // function of the parameters, not of the position — which is why the
